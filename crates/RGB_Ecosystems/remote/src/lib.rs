@@ -14,4 +14,4 @@ pub mod server;
 pub use client::{probe, Probed, RemoteBackend, RemoteConfig};
 pub use master::{list_audio, AudioFrom, AudioHub};
 pub use proto::{DEFAULT_PORT, SERVICE};
-pub use server::{Slave, SlaveConfig, SlaveState};
+pub use server::{DeviceLook, Slave, SlaveConfig, SlaveState};

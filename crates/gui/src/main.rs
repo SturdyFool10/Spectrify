@@ -1,4 +1,4 @@
-//! `spectrify-gui`: the editor window.
+//! `spectrify-gui`: the editor window; `spectrify-gui --daemon` runs with no window (see `gui::daemon`).
 
 use gui::app::{workspace_path, Gui};
 use gui::settings::Settings;
@@ -93,6 +93,14 @@ impl GameLogic for App {
 
 fn main() -> std::process::ExitCode {
     logger::init();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!("spectrify-gui                 the editor window\nspectrify-gui --daemon        no window: listens for another computer to take control of this computer's lights, and runs the saved layers on them\n                              when none has for a while (see Settings > Startup & Daemon)");
+        return std::process::ExitCode::SUCCESS;
+    }
+    if args.iter().any(|a| a == "--daemon") {
+        return gui::daemon::run_daemon();
+    }
     let (settings, note) = Settings::load(&Settings::path());
     let path = workspace_path();
     // SPECTRIFY_GUI_DEMO=1 opens an example layout instead of the saved one (and never overwrites the saved one unless you press Save).

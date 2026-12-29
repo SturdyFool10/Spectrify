@@ -386,6 +386,56 @@ impl ScanSettings {
     }
 }
 
+/// What the program is when the computer starts, and as what.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StartMode {
+    /// The editor window.
+    #[default]
+    Window,
+    /// No window: the daemon (see `daemon`), which lists this computer's lights to the computers that control it and runs the layers itself when none does.
+    Daemon,
+}
+
+/// Starting with the computer.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StartupSettings {
+    /// Start Spectrify when you log in. Takes effect at once: the system's own list of programs to start (an XDG autostart entry on Linux, the
+    /// Run key on Windows, a launch agent on macOS) is written or removed.
+    pub launch_at_login: bool,
+    /// As what it starts: `window` (the editor) or `daemon` (no window).
+    pub mode: StartMode,
+}
+
+impl Default for StartupSettings {
+    fn default() -> Self {
+        StartupSettings { launch_at_login: false, mode: StartMode::Window }
+    }
+}
+
+/// The daemon: `spectrify-gui --daemon` runs with no window, from these settings and the saved layout. It always listens for another computer
+/// to take control; when none has told it anything for a while it runs the layers on this computer's own lights, and it hands them back the moment
+/// one does.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DaemonSettings {
+    /// Listen for another computer to take control (Remote Control with the name, port and token under Privacy), whether or not `remote_control.allow_control`
+    /// is on: that one is for the window.
+    pub listen_for_control: bool,
+    /// Seconds with no command from any computer before it runs the layers on the lights itself. `0` waits for a computer to take control and never
+    /// runs them alone.
+    pub run_alone_after_secs: f32,
+    /// Read `gui.json` and the layout again when they change, and apply them without restarting.
+    pub follow_files: bool,
+}
+
+impl Default for DaemonSettings {
+    fn default() -> Self {
+        DaemonSettings { listen_for_control: true, run_alone_after_secs: 20.0, follow_files: true }
+    }
+}
+
 /// A computer this one controls: its lights are drawn on this canvas and what they show is computed here.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -417,6 +467,9 @@ pub struct RemoteControlSettings {
     pub allow_control: bool,
     /// How the others see this computer; empty uses the computer's own name.
     pub name: String,
+    /// What the others know this computer by: every light it lends is saved in their layouts under it, so it must not change. Made once (from the
+    /// name this computer had, so layouts saved before it existed still match) and kept; change it only to make the others see a new computer.
+    pub id: String,
     pub port: u16,
     /// What another computer must give to control this one. Empty lets anything on the network control these lights.
     pub token: String,
@@ -433,7 +486,19 @@ pub struct RemoteControlSettings {
 
 impl Default for RemoteControlSettings {
     fn default() -> Self {
-        RemoteControlSettings { allow_control: false, name: String::new(), port: backends::remote::DEFAULT_PORT, token: String::new(), advertise: true, audio: true, find_on_network: true, find_token: String::new(), computers: Vec::new() }
+        RemoteControlSettings { allow_control: false, name: String::new(), id: String::new(), port: backends::remote::DEFAULT_PORT, token: String::new(), advertise: true, audio: true, find_on_network: true, find_token: String::new(), computers: Vec::new() }
+    }
+}
+
+impl RemoteControlSettings {
+    /// The id this computer lends its lights under, made (and remembered) the first time it is needed. `name` is what the computer is called now.
+    /// True if it was made, so the settings want saving.
+    pub fn ensure_id(&mut self, name: &str) -> bool {
+        if !self.id.trim().is_empty() {
+            return false;
+        }
+        self.id = backends::remote::SlaveConfig::new(name).id;
+        true
     }
 }
 
@@ -573,6 +638,8 @@ pub struct Settings {
     pub sound: SoundSettings,
     #[serde(alias = "slave")]
     pub remote_control: RemoteControlSettings,
+    pub startup: StartupSettings,
+    pub daemon: DaemonSettings,
     pub ring: RingSettings,
     pub shaders: ShaderSettings,
     pub studio: StudioSettings,
@@ -595,6 +662,8 @@ impl Default for Settings {
             live: LiveSettings::default(),
             sound: SoundSettings::default(),
             remote_control: RemoteControlSettings::default(),
+            startup: StartupSettings::default(),
+            daemon: DaemonSettings::default(),
             ring: RingSettings::default(),
             shaders: ShaderSettings::default(),
             studio: StudioSettings::default(),
@@ -739,5 +808,21 @@ mod tests {
         assert_eq!(v[0].shape, VirtualShape::Strip { leds: 5 });
         assert_eq!(v[1].shape, VirtualShape::Matrix { width: 4, height: 3 });
         assert!(Settings::default().virtual_devices.len() >= 4);
+    }
+}
+
+#[cfg(test)]
+mod id_tests {
+    use super::*;
+
+    #[test]
+    fn the_computers_id_is_made_once_and_survives_a_rename() {
+        let mut s = RemoteControlSettings::default();
+        assert!(s.ensure_id("Desktop PC"));
+        assert_eq!(s.id, "desktop-pc", "the same id layouts saved before ids existed already use");
+        assert!(!s.ensure_id("Something Else"));
+        assert_eq!(s.id, "desktop-pc");
+        let back: RemoteControlSettings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.id, "desktop-pc");
     }
 }

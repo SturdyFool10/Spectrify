@@ -16,12 +16,10 @@ use sturdy::ui::{Border, Clip, CornerRadius, Cursor, Direction, ElementDesc, Pad
 fn choices(path: &str) -> Option<&'static [&'static str]> {
     match path {
         "live.runtime" => Some(&["auto", "cpu", "gpu"]),
+        "startup.mode" => Some(&["window", "daemon"]),
         _ => None,
     }
 }
-
-/// The order the sections are listed in.
-const ORDER: &[&str] = &["canvas", "live", "sound", "remote_control", "scan", "shaders", "theme", "keys", "layout", "ring", "window"];
 
 /// Every scan backend the editor knows, for the switches of `scan.backends`.
 const BACKENDS: &[&str] = &["lan", "linux-leds", "gpu", "laptops", "motherboard", "wooting", "corsair", "logitech", "dynamic-lighting", "hid", "razer"];
@@ -68,39 +66,28 @@ pub fn number_step(v: f64, integer: bool) -> f32 {
     (p * if m < 1.5 { 1.0 } else if m < 3.5 { 2.0 } else if m < 7.5 { 5.0 } else { 10.0 }) as f32
 }
 
-/// The sections of the file in the order they are listed: each top-level group, then one for the loose top-level values.
-pub fn sections(root: &Value) -> Vec<String> {
-    let Some(o) = root.as_object() else { return Vec::new() };
-    let mut out: Vec<String> = o.iter().filter(|(_, v)| v.is_object()).map(|(k, _)| k.clone()).collect();
-    // what people reach for first comes first; anything new follows in the file's own order
-    out.sort_by_key(|k| ORDER.iter().position(|o| o == k).unwrap_or(ORDER.len()));
-    if o.values().any(|v| !v.is_object()) {
-        out.push("general".into());
-    }
-    out
-}
-
 impl Gui {
     pub(crate) fn settings_screen(&mut self, ui: &mut Ui<'_>) {
+        use crate::settings_groups::{listed, others, paths_of, Item, CATEGORIES, OTHER};
         let p = self.pal.clone();
         let root = serde_json::to_value(&self.settings).unwrap_or(Value::Null);
-        let secs = sections(&root);
-        if !secs.contains(&self.settings_section) {
-            self.settings_section = secs.first().cloned().unwrap_or_default();
+        let secs = listed(&root);
+        if !secs.iter().any(|(id, _)| *id == self.settings_section) {
+            self.settings_section = secs.first().map(|s| s.0.clone()).unwrap_or_default();
         }
         let _row = ui.element(&ElementDesc::new().id("settings".into()).width(Sizing::Grow).height(Sizing::Grow).direction(Direction::LeftToRight));
         {
-            let _nav = ui.element(&ElementDesc::new().id("settings.nav".into()).width(Sizing::Fixed(220.0)).height(Sizing::Grow).direction(Direction::TopToBottom).padding(Padding::all(12)).child_gap(2));
+            let _nav = ui.element(&ElementDesc::new().id("settings.nav".into()).width(Sizing::Fixed(220.0)).height(Sizing::Grow).direction(Direction::TopToBottom).padding(Padding::all(12)).child_gap(2).clip(Clip::vertical()));
             label(ui, "SETTINGS", 11, p.text_muted);
-            for s in &secs {
-                let id = format!("settings.nav.{s}");
-                let (selected, hot) = (self.settings_section == *s, ui.hovered(&id));
+            for (sid, stitle) in &secs {
+                let id = format!("settings.nav.{sid}");
+                let (selected, hot) = (self.settings_section == *sid, ui.hovered(&id));
                 {
                     let _r = ui.element(&ElementDesc::new().id(id.clone()).width(Sizing::Grow).height(Sizing::Fixed(32.0)).padding(Padding::symmetric(10, 0)).background(c(if selected { p.accent } else if hot { p.hover } else { [0.0; 4] })).corner_radius(CornerRadius::all(6.0)).align(sturdy::ui::ChildAlignment::new(sturdy::ui::AlignX::Left, sturdy::ui::AlignY::Center)).cursor(Cursor::Pointer));
-                    label(ui, &title(s), 13, if selected { p.accent_text } else { p.text });
+                    label(ui, stitle, 13, if selected { p.accent_text } else { p.text });
                 }
                 if ui.clicked(&id) {
-                    self.settings_section = s.clone();
+                    self.settings_section = sid.clone();
                 }
             }
         }
@@ -111,52 +98,66 @@ impl Gui {
         // a column of a readable width, not the whole window
         let _body = ui.element(&ElementDesc::new().id("settings.body".into()).width(Sizing::Fixed(760.0)).height(Sizing::Fit).direction(Direction::TopToBottom).child_gap(8));
         let section = self.settings_section.clone();
+        let category = CATEGORIES.iter().find(|c| c.id == section);
+        let (shown_title, blurb) = category.map_or((OTHER.1, "Settings no group above lists."), |c| (c.title, c.blurb));
+        // what this screen edits, as paths into the file
+        let paths: Vec<String> = category.map_or_else(|| others(&root), |c| paths_of(c, &root));
         {
             let _h = ui.element(&row("settings.head".into()));
-            label(ui, &title(&section), 20, p.text);
+            label(ui, shown_title, 20, p.text);
             spacer(ui);
-            if button(ui, &p, "settings.reset", "Reset section to defaults", false) {
+            if button(ui, &p, "settings.reset", "Reset these to defaults", false) {
                 let defaults = serde_json::to_value(Settings::default()).unwrap_or(Value::Null);
                 let mut next = root.clone();
-                let keys: Vec<String> = if section == "general" { root.as_object().map(|o| o.iter().filter(|(_, v)| !v.is_object()).map(|(k, _)| k.clone()).collect()).unwrap_or_default() } else { vec![section.clone()] };
-                for k in keys {
-                    if let (Some(d), Some(o)) = (defaults.get(&k), next.as_object_mut()) {
-                        o.insert(k, d.clone());
+                for path in &paths {
+                    if let Some(d) = value_at(&defaults, path) {
+                        set_at(&mut next, path, d.clone());
                     }
                 }
                 self.apply_settings_value(next);
             }
         }
+        label(ui, blurb, 12, p.text_muted);
         label(ui, &clip_text(&format!("Saved to {} as you change it; every change takes effect at once.", Settings::path().display()), 100), 11, p.text_muted);
         let mut next = root.clone();
         let mut changed = false;
-        if section == "general" {
-            let loose: Vec<String> = root.as_object().map(|o| o.iter().filter(|(_, v)| !v.is_object()).map(|(k, _)| k.clone()).collect()).unwrap_or_default();
-            for k in loose {
-                changed |= self.setting_field(ui, &root, &mut next, &k);
-            }
-        } else if section == "remote_control" {
-            self.remote_control_section(ui, &root, &mut next, &mut changed);
-        } else if let Some(o) = root.get(&section).and_then(Value::as_object) {
-            let keys: Vec<String> = o.keys().cloned().collect();
-            for k in keys {
-                // the list of sound devices is chosen from what there is, below
-                if section == "sound" && k == "sources" {
-                    continue;
+        if section != "sound" {
+            // listening to the sound devices only while they are on screen (or the studio is)
+            self.sound_monitor = None;
+        }
+        match category {
+            Some(cat) => {
+                for item in cat.items {
+                    match item {
+                        Item::Heading(h) => {
+                            let _gap = ui.element(&ElementDesc::new().width(Sizing::Grow).height(Sizing::Fixed(6.0)));
+                            drop(_gap);
+                            label(ui, &h.to_uppercase(), 11, p.text_muted);
+                        }
+                        Item::Note(n) => {
+                            for line in wrap_text(n, 100) {
+                                label(ui, &line, 12, p.text_muted);
+                            }
+                        }
+                        Item::Group(g) => {
+                            let keys: Vec<String> = root.get(*g).and_then(Value::as_object).map(|o| o.keys().cloned().collect()).unwrap_or_default();
+                            for k in keys {
+                                changed |= self.setting_field(ui, &root, &mut next, &format!("{g}.{k}"));
+                            }
+                        }
+                        Item::Path(path) => {
+                            if value_at(&root, path).is_some() {
+                                changed |= self.setting_field(ui, &root, &mut next, path);
+                            }
+                        }
+                        Item::Custom(custom) => self.custom_block(ui, *custom, &mut next, &mut changed),
+                    }
                 }
-                changed |= self.setting_field(ui, &root, &mut next, &format!("{section}.{k}"));
             }
-            if section == "sound" {
-                self.sound_choices(ui, &mut next, &mut changed);
-            }
-            if section != "sound" {
-                self.sound_monitor = None;
-            }
-            if section == "live" {
-                self.gpu_choices(ui, &mut next, &mut changed, "live.gpu", "Compute GPU (runs the effects; need not be the one the window is drawn on)");
-            }
-            if section == "window" {
-                self.gpu_choices(ui, &mut next, &mut changed, "window.gpu", "Graphics GPU (draws the window)");
+            None => {
+                for path in &paths {
+                    changed |= self.setting_field(ui, &root, &mut next, path);
+                }
             }
         }
         if changed {
@@ -166,6 +167,38 @@ impl Gui {
             for line in wrap_text(err, 90).into_iter().take(4) {
                 label(ui, &line, 12, p.danger);
             }
+        }
+    }
+
+    /// The parts of the settings that have a screen of their own.
+    fn custom_block(&mut self, ui: &mut Ui<'_>, custom: crate::settings_groups::Block, next: &mut Value, changed: &mut bool) {
+        use crate::settings_groups::Block;
+        match custom {
+            Block::ComputeGpu => self.gpu_choices(ui, next, changed, "live.gpu", "Compute GPU (runs the effects; need not be the one the window is drawn on)"),
+            Block::GraphicsGpu => self.gpu_choices(ui, next, changed, "window.gpu", "Graphics GPU (draws the window)"),
+            Block::SoundDevices => self.sound_choices(ui, next, changed),
+            Block::ControlToken => self.rc_token_box(ui, next, changed),
+            Block::FindToken => self.rc_find_token(ui, next, changed),
+            Block::Computers => self.rc_computers(ui, next, changed),
+            Block::StartupEntry => self.startup_entry_note(ui),
+        }
+    }
+
+    /// Where the system's start-up list keeps this program's entry, and what it will do.
+    fn startup_entry_note(&mut self, ui: &mut Ui<'_>) {
+        let p = self.pal.clone();
+        let s = self.settings.startup.clone();
+        let what = match s.mode {
+            crate::settings::StartMode::Window => "the editor",
+            crate::settings::StartMode::Daemon => "the daemon, with no window",
+        };
+        let line = match (s.launch_at_login, crate::startup::entry_path()) {
+            (true, Some(path)) => format!("Starts {what} when you log in ({}).", path.display()),
+            (true, None) => format!("Starts {what} when you log in (in the Windows Run list)."),
+            (false, _) => "Does not start with the computer.".to_string(),
+        };
+        for l in wrap_text(&line, 100) {
+            label(ui, &l, 12, p.text_muted);
         }
     }
 
@@ -476,13 +509,12 @@ mod tests {
     }
 
     #[test]
-    fn every_group_of_the_file_is_a_section_and_the_loose_values_are_general() {
-        let s = sections(&root());
-        for k in ["window", "layout", "theme", "canvas", "keys", "scan", "live", "ring", "shaders"] {
+    fn the_screen_lists_the_categories_in_the_order_people_reach_for_them() {
+        let s: Vec<String> = crate::settings_groups::listed(&root()).into_iter().map(|c| c.0).collect();
+        assert_eq!(s[0], "general");
+        for k in ["performance", "sound", "privacy", "remote_control", "startup"] {
             assert!(s.contains(&k.to_string()), "{k} in {s:?}");
         }
-        assert_eq!(s.last().map(String::as_str), Some("general"), "fonts, new_layer_effect and the device list");
-        assert_eq!(s[0], "canvas", "in the order people reach for them, not alphabetical: {s:?}");
     }
 
     #[test]

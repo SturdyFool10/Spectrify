@@ -45,6 +45,11 @@ pub struct SlaveState {
     /// Devices that have been claimed by a master, and where from.
     pub driven: Vec<(String, SocketAddr)>,
     pub masters: usize,
+    /// How long since a master last told it to do anything with a light (claim one, show something, switch it): since it started if none has.
+    /// A master that is only looking at the list, or recording sound, is not a command.
+    pub idle: Duration,
+    /// How many such commands there have been.
+    pub commands: u64,
 }
 
 enum Job {
@@ -55,10 +60,59 @@ enum Job {
 
 struct Worker {
     info: WireDevice,
-    jobs: mpsc::UnboundedSender<Job>,
+    jobs: mpsc::Sender<Job>,
     /// Which connection drives it: `(connection id, its address)`.
     owner: Mutex<Option<(u64, SocketAddr)>>,
     state: Arc<Mutex<(bool, Option<String>)>>,
+    shown: Arc<Mutex<Shown>>,
+}
+
+/// What a light was last told to show: kept so the machine it is plugged into can draw it.
+#[derive(Default)]
+struct Shown {
+    /// Switched off by a master: it shows nothing whatever it was last given.
+    off: bool,
+    channels: std::collections::HashMap<usize, Vec<rgb::Color>>,
+}
+
+/// What one of the slave's devices is showing now, as colours in the order of each channel's LEDs.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DeviceLook {
+    pub device: String,
+    /// Channels that have been shown something since the slave started; the others are absent.
+    pub channels: std::collections::HashMap<usize, Vec<rgb::Color>>,
+}
+
+/// The colours that `pixels` stand for: byte order and the chain order of a matrix undone.
+fn colours_of(pixels: &rgb::Pixels, desc: Option<&rgb::ChannelDesc>) -> Vec<rgb::Color> {
+    use rgb::{Color, ColorOrder, Pixels};
+    let order = desc.map_or(ColorOrder::Rgb, |d| d.caps.order);
+    // where each of r, g, b went when the bytes were put in the device's order
+    let slot = order.apply([0usize, 1, 2]);
+    let at = |v: [u8; 3], c: usize| v[slot.iter().position(|s| *s == c).unwrap_or(c)] as f32 / 255.0;
+    let mut out: Vec<Color> = match pixels {
+        Pixels::Rgb(v) => v.iter().map(|p| Color::new(at(*p, 0), at(*p, 1), at(*p, 2))).collect(),
+        Pixels::Rgbw(v) => v.iter().map(|p| { let w = p[3] as f32 / 255.0; Color::new(at([p[0], p[1], p[2]], 0) + w, at([p[0], p[1], p[2]], 1) + w, at([p[0], p[1], p[2]], 2) + w) }).collect(),
+        Pixels::Rgbww(v) => v.iter().map(|p| { let w = (p[3] as f32 + p[4] as f32) / 255.0; Color::new(at([p[0], p[1], p[2]], 0) + w, at([p[0], p[1], p[2]], 1) + w, at([p[0], p[1], p[2]], 2) + w) }).collect(),
+        Pixels::Cct(v) => v.iter().map(|p| { let l = p.level as f32 / 255.0; Color::new(l, l, l) }).collect(),
+        Pixels::Mono(v) => v.iter().map(|p| { let l = *p as f32 / 255.0; Color::new(l, l, l) }).collect(),
+    };
+    if let Some(d) = desc {
+        if let rgb::Shape::Matrix { width, height } = d.shape {
+            if d.wiring != rgb::Layout::RowMajor && out.len() == width * height {
+                let wired = out.clone();
+                for y in 0..height {
+                    for x in 0..width {
+                        out[y * width + x] = wired[d.wiring.index(x, y, width, height)];
+                    }
+                }
+            }
+        }
+    }
+    for c in &mut out {
+        *c = Color::new(c.r.min(1.0), c.g.min(1.0), c.b.min(1.0));
+    }
+    out
 }
 
 struct Shared {
@@ -66,6 +120,18 @@ struct Shared {
     workers: Vec<Worker>,
     next_conn: AtomicU64,
     masters: Mutex<Vec<u64>>,
+    last_command: Mutex<std::time::Instant>,
+    commands: AtomicU64,
+    /// Connections open now, masters or not.
+    open: std::sync::atomic::AtomicUsize,
+}
+
+impl Shared {
+    /// A master has told a light what to do.
+    fn commanded(&self) {
+        *self.last_command.lock().unwrap() = std::time::Instant::now();
+        self.commands.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// A running slave. Dropping it (or calling [`stop`](Self::stop)) closes the port and stops advertising.
@@ -85,10 +151,11 @@ impl Slave {
             .into_iter()
             .map(|d| {
                 let info = WireDevice::from(d.info());
-                let (tx, rx) = mpsc::unbounded_channel();
+                let (tx, rx) = mpsc::channel(JOBS_QUEUED);
                 let state = Arc::new(Mutex::new((false, None)));
-                tokio::spawn(run_device(d, rx, state.clone(), config.clock_skew_micros));
-                Worker { info, jobs: tx, owner: Mutex::new(None), state }
+                let shown = Arc::new(Mutex::new(Shown::default()));
+                tokio::spawn(run_device(d, rx, state.clone(), shown.clone(), config.clock_skew_micros));
+                Worker { info, jobs: tx, owner: Mutex::new(None), state, shown }
             })
             .collect();
         info!(name = %config.name, %local, devices = workers.len(), auth = config.token.is_some(), "remote control: listening");
@@ -96,7 +163,7 @@ impl Slave {
             warn!("remote control has no token: anything that can reach {local} can drive these lights");
         }
         let mdns = config.advertise.then(|| advertise(&config, local.port())).flatten();
-        let shared = Arc::new(Shared { config, workers, next_conn: AtomicU64::new(1), masters: Mutex::new(Vec::new()) });
+        let shared = Arc::new(Shared { config, workers, next_conn: AtomicU64::new(1), masters: Mutex::new(Vec::new()), last_command: Mutex::new(std::time::Instant::now()), commands: AtomicU64::new(0), open: std::sync::atomic::AtomicUsize::new(0) });
         let (stop, stopped) = watch::channel(false);
         tokio::spawn(accept(listener, shared.clone(), stopped));
         Ok(Slave { shared, local, stop, _mdns: mdns })
@@ -108,7 +175,20 @@ impl Slave {
 
     pub fn state(&self) -> SlaveState {
         let driven = self.shared.workers.iter().filter_map(|w| w.owner.lock().unwrap().map(|(_, a)| (w.info.name.clone(), a))).collect();
-        SlaveState { listening: Some(self.local), driven, masters: self.shared.masters.lock().unwrap().len() }
+        SlaveState { listening: Some(self.local), driven, masters: self.shared.masters.lock().unwrap().len(), idle: self.shared.last_command.lock().unwrap().elapsed(), commands: self.shared.commands.load(Ordering::Relaxed) }
+    }
+
+    /// What each device was last told to show (a device switched off by a master shows nothing). For an editor to draw on its canvas.
+    pub fn looks(&self) -> Vec<DeviceLook> {
+        self.shared
+            .workers
+            .iter()
+            .map(|w| {
+                let shown = w.shown.lock().unwrap();
+                let channels = if shown.off { shown.channels.iter().map(|(c, v)| (*c, vec![rgb::Color::BLACK; v.len()])).collect() } else { shown.channels.clone() };
+                DeviceLook { device: w.info.id.clone(), channels }
+            })
+            .collect()
     }
 
     pub fn stop(&self) {
@@ -140,7 +220,16 @@ async fn accept(listener: TcpListener, shared: Arc<Shared>, mut stopped: watch::
             _ = stopped.changed() => break,
             accepted = listener.accept() => match accepted {
                 Ok((socket, peer)) => {
-                    tokio::spawn(connection(socket, peer, shared.clone(), stopped.clone()));
+                    if shared.open.fetch_add(1, Ordering::Relaxed) >= MAX_CONNECTIONS {
+                        shared.open.fetch_sub(1, Ordering::Relaxed);
+                        debug!(%peer, "remote control: too many connections; refused");
+                        continue;
+                    }
+                    let (shared, stopped) = (shared.clone(), stopped.clone());
+                    tokio::spawn(async move {
+                        connection(socket, peer, shared.clone(), stopped).await;
+                        shared.open.fetch_sub(1, Ordering::Relaxed);
+                    });
                 }
                 Err(e) => {
                     warn!("remote control: accept failed: {e}");
@@ -160,13 +249,51 @@ fn merge_into(into: &mut Submission, frames: Vec<rgb::ChannelFrame>) {
     }
 }
 
+/// How many jobs one device may have waiting for it. A device that has stopped answering (a hung USB controller, a lamp that fell off the network)
+/// must not make the slave's memory grow with every frame a master keeps sending: frames past this are dropped, and the newer ones that follow
+/// replace them anyway.
+const JOBS_QUEUED: usize = 64;
+
+/// How many messages for one master may wait to be written. Past this the master is not reading and what is sent to it is dropped.
+const OUT_QUEUED: usize = 256;
+
+/// A master that has said nothing for this long is gone (it pings every second), whether or not the connection says so: a computer that lost
+/// power or its network never closes it.
+const MASTER_IDLE: Duration = Duration::from_secs(20);
+
+/// The longest a message to a master may take to write before the master is given up on.
+const WRITE_LIMIT: Duration = Duration::from_secs(10);
+
+/// The longest one call to a device may take.
+const DEVICE_LIMIT: Duration = Duration::from_secs(10);
+
+/// How many masters at once. Every one costs a task and buffers; a port scanner or a loop of reconnects must not add them without end.
+const MAX_CONNECTIONS: usize = 32;
+
+async fn limited(call: impl std::future::Future<Output = rgb::Result<()>>) -> rgb::Result<()> {
+    tokio::time::timeout(DEVICE_LIMIT, call).await.unwrap_or_else(|_| Err(Error::Timeout("the device did not answer in time".into())))
+}
+
+/// Puts a job on a device's queue unless that is full, when the job is dropped (frames are the only thing sent at a rate that could fill it).
+fn queue(w: &Worker, job: Job) {
+    if let Err(mpsc::error::TrySendError::Full(_)) = w.jobs.try_send(job) {
+        debug!(device = %w.info.name, "remote control: the device is not keeping up; a message was dropped");
+    }
+}
+
+/// Puts a message on a master's queue. False once the master is gone; a message that finds the queue full is dropped (the master is not reading).
+fn tell(out: &mpsc::Sender<Outgoing>, message: Outgoing) -> bool {
+    !matches!(out.try_send(message), Err(mpsc::error::TrySendError::Closed(_)))
+}
+
 /// How many frames waiting for their moment one device keeps: more than a master is ever ahead by, so a flood cannot grow without bound.
 const MAX_WAITING: usize = 256;
 
 /// One device's own task: connects it when something is first to be shown, shows frames at the moment they are stamped for (so devices on
 /// several computers change together), shows only the newest of whatever is due at once, and reconnects after a failure. Devices that hold
 /// frames until a stamp themselves (NightDriver) are given the stamp and left to it.
-async fn run_device(mut device: Box<dyn Device>, mut jobs: mpsc::UnboundedReceiver<Job>, state: Arc<Mutex<(bool, Option<String>)>>, skew: i64) {
+async fn run_device(mut device: Box<dyn Device>, mut jobs: mpsc::Receiver<Job>, state: Arc<Mutex<(bool, Option<String>)>>, shown: Arc<Mutex<Shown>>, skew: i64) {
+    let descs = device.info().channels.clone();
     let clock = move || from_micros(micros(SystemTime::now()) + skew);
     let native = {
         let info = device.info();
@@ -247,9 +374,20 @@ async fn run_device(mut device: Box<dyn Device>, mut jobs: mpsc::UnboundedReceiv
                     }
                 }
             }
+            match &j {
+                Job::Show(s) => {
+                    let mut shown = shown.lock().unwrap();
+                    shown.off = false;
+                    for f in &s.frames {
+                        shown.channels.insert(f.channel, colours_of(&f.pixels, descs.get(f.channel)));
+                    }
+                }
+                Job::Power(on) => shown.lock().unwrap().off = !*on,
+                Job::Resize(..) => {}
+            }
             let result = match j {
-                Job::Show(s) => device.submit(&s).await,
-                Job::Power(on) => device.set_power(on).await,
+                Job::Show(s) => limited(device.submit(&s)).await,
+                Job::Power(on) => limited(device.set_power(on)).await,
                 Job::Resize(..) => Ok(()),
             };
             match result {
@@ -280,9 +418,9 @@ enum Outgoing {
 /// no sound hardware, or to tell a network problem from a sound-device one.
 pub const TEST_TONE: &str = "test-tone";
 
-async fn test_tone(stream: u16, rate: u32, wanted: audio::Codec, out: mpsc::UnboundedSender<Outgoing>) {
+async fn test_tone(stream: u16, rate: u32, wanted: audio::Codec, out: mpsc::Sender<Outgoing>) {
     let rate = rate.clamp(4_000, 48_000);
-    let _ = out.send(Outgoing::Reply(Reply::AudioStarted { stream, rate, codec: wanted as u8 }));
+    let _ = tell(&out, Outgoing::Reply(Reply::AudioStarted { stream, rate, codec: wanted as u8 }));
     let per_packet = (rate as usize * AUDIO_PACKET_MS / 1000).max(1);
     let mut tick = tokio::time::interval(Duration::from_millis(AUDIO_PACKET_MS as u64));
     let (mut sequence, mut n) = (0u32, 0usize);
@@ -292,7 +430,7 @@ async fn test_tone(stream: u16, rate: u32, wanted: audio::Codec, out: mpsc::Unbo
         n += per_packet;
         let packet = AudioPacket { stream, sequence, captured_micros: micros(SystemTime::now()), samples: per_packet as u32, codec: wanted as u8, data: audio::codec::encode(wanted, &samples) };
         sequence = sequence.wrapping_add(1);
-        if out.send(Outgoing::Audio(packet.encode())).is_err() {
+        if !tell(&out, Outgoing::Audio(packet.encode())) {
             return;
         }
     }
@@ -302,7 +440,7 @@ async fn test_tone(stream: u16, rate: u32, wanted: audio::Codec, out: mpsc::Unbo
 const AUDIO_PACKET_MS: usize = 20;
 
 /// One recording: from the device to packets. Ends when its task is aborted (the master stopped it or left), which drops the recorder.
-async fn record(stream: u16, source: String, rate: u32, wanted: audio::Codec, out: mpsc::UnboundedSender<Outgoing>) {
+async fn record(stream: u16, source: String, rate: u32, wanted: audio::Codec, out: mpsc::Sender<Outgoing>) {
     if source == TEST_TONE {
         return test_tone(stream, rate, wanted, out).await;
     }
@@ -311,14 +449,14 @@ async fn record(stream: u16, source: String, rate: u32, wanted: audio::Codec, ou
     let mut recorder = match recorder {
         Ok(Ok(r)) => r,
         Ok(Err(e)) => {
-            let _ = out.send(Outgoing::Reply(Reply::AudioFailed { stream, reason: e.to_string() }));
+            let _ = tell(&out, Outgoing::Reply(Reply::AudioFailed { stream, reason: e.to_string() }));
             return;
         }
         Err(_) => return,
     };
     let target = rate.clamp(4_000, recorder.sample_rate);
     let mut resampler = audio::Resampler::new(recorder.sample_rate, target);
-    let _ = out.send(Outgoing::Reply(Reply::AudioStarted { stream, rate: target, codec: wanted as u8 }));
+    let _ = tell(&out, Outgoing::Reply(Reply::AudioStarted { stream, rate: target, codec: wanted as u8 }));
     let per_packet = (target as usize * AUDIO_PACKET_MS / 1000).max(1);
     let mut pending: Vec<f32> = Vec::new();
     let mut sequence = 0u32;
@@ -333,7 +471,7 @@ async fn record(stream: u16, source: String, rate: u32, wanted: audio::Codec, ou
             let packet = AudioPacket { stream, sequence, captured_micros: micros(started), samples: samples.len() as u32, codec: wanted as u8, data: audio::codec::encode(wanted, &samples) };
             sequence = sequence.wrapping_add(1);
             started += Duration::from_micros(samples.len() as u64 * 1_000_000 / target as u64);
-            if out.send(Outgoing::Audio(packet.encode())).is_err() {
+            if !tell(&out, Outgoing::Audio(packet.encode())) {
                 return;
             }
         }
@@ -379,19 +517,35 @@ async fn connection(socket: TcpStream, peer: SocketAddr, shared: Arc<Shared>, mu
     shared.masters.lock().unwrap().push(id);
     debug!(%peer, "remote control: a master connected");
 
-    let (out, mut out_rx) = mpsc::unbounded_channel::<Outgoing>();
+    let (out, mut out_rx) = mpsc::channel::<Outgoing>(OUT_QUEUED);
     let writer = tokio::spawn(async move {
         while let Some(r) = out_rx.recv().await {
-            let sent = match r {
-                Outgoing::Reply(r) => write_message(&mut wr, KIND_REPLY, &json(&r)).await,
-                Outgoing::Audio(bytes) => write_message(&mut wr, KIND_AUDIO, &bytes).await,
+            let write = async {
+                match r {
+                    Outgoing::Reply(r) => write_message(&mut wr, KIND_REPLY, &json(&r)).await,
+                    Outgoing::Audio(bytes) => write_message(&mut wr, KIND_AUDIO, &bytes).await,
+                }
             };
-            if sent.is_err() {
+            // a master that stopped reading would otherwise hold this connection (and what is recorded for it) for ever
+            if !matches!(tokio::time::timeout(WRITE_LIMIT, write).await, Ok(Ok(()))) {
                 break;
             }
         }
-        let _ = wr.shutdown().await;
+        let _ = tokio::time::timeout(WRITE_LIMIT, wr.shutdown()).await;
     });
+    // Messages are read on a task of their own: a read cut short because something else in the loop was ready would lose what it had already
+    // taken of a message and leave the rest of the stream misaligned.
+    let (incoming_tx, mut incoming) = mpsc::channel::<std::io::Result<(u8, Vec<u8>)>>(64);
+    let reader = tokio::spawn(async move {
+        loop {
+            let msg = read_message(&mut rd).await;
+            let failed = msg.is_err();
+            if incoming_tx.send(msg).await.is_err() || failed {
+                break;
+            }
+        }
+    });
+    let mut last_heard = tokio::time::Instant::now();
     // what this master was last told about each device
     let mut told: Vec<Option<(bool, Option<String>)>> = vec![None; shared.workers.len()];
     let mut recordings: std::collections::HashMap<u16, tokio::task::JoinHandle<()>> = std::collections::HashMap::new();
@@ -400,27 +554,34 @@ async fn connection(socket: TcpStream, peer: SocketAddr, shared: Arc<Shared>, mu
         tokio::select! {
             _ = stopped.changed() => break,
             _ = tick.tick() => {
+                if last_heard.elapsed() > MASTER_IDLE {
+                    info!(%peer, "remote control: a master said nothing for {} s; dropped", MASTER_IDLE.as_secs());
+                    break;
+                }
                 for (i, w) in shared.workers.iter().enumerate() {
                     let mine = w.owner.lock().unwrap().is_some_and(|(o, _)| o == id);
                     let now = if mine { w.state.lock().unwrap().clone() } else if told[i].is_some() { (false, Some("another master took this device".to_string())) } else { continue };
                     if told[i].as_ref() != Some(&now) {
                         told[i] = Some(now.clone());
-                        let _ = out.send(Outgoing::Reply(Reply::State { device: i, connected: now.0, error: now.1 }));
+                        let _ = tell(&out, Outgoing::Reply(Reply::State { device: i, connected: now.0, error: now.1 }));
                     }
                 }
             }
-            msg = read_message(&mut rd) => {
-                let Ok((kind, body)) = msg else { break };
+            msg = incoming.recv() => {
+                let Some(Ok((kind, body))) = msg else { break };
+                last_heard = tokio::time::Instant::now();
                 match kind {
                     KIND_SUBMIT => {
+                        shared.commanded();
                         let Ok((device, submission)) = decode_submit(&body) else { break };
                         let Some(w) = shared.workers.get(device) else { continue };
                         if w.owner.lock().unwrap().is_some_and(|(o, _)| o == id) {
-                            let _ = w.jobs.send(Job::Show(submission));
+                            queue(w, Job::Show(submission));
                         }
                     }
                     KIND_CONTROL => match parse::<Control>(&body) {
                         Ok(Control::Claim { device }) => {
+                            shared.commanded();
                             if let Some(w) = shared.workers.get(device) {
                                 let previous = w.owner.lock().unwrap().replace((id, peer));
                                 if previous.is_some_and(|(o, _)| o != id) {
@@ -430,28 +591,30 @@ async fn connection(socket: TcpStream, peer: SocketAddr, shared: Arc<Shared>, mu
                             }
                         }
                         Ok(Control::Power { device, on }) => {
+                            shared.commanded();
                             if let Some(w) = shared.workers.get(device) {
                                 if w.owner.lock().unwrap().is_some_and(|(o, _)| o == id) {
-                                    let _ = w.jobs.send(Job::Power(on));
+                                    queue(w, Job::Power(on));
                                 }
                             }
                         }
                         Ok(Control::Resize { device, channel, leds }) => {
+                            shared.commanded();
                             if let Some(w) = shared.workers.get(device) {
                                 if w.owner.lock().unwrap().is_some_and(|(o, _)| o == id) {
-                                    let _ = w.jobs.send(Job::Resize(channel, leds));
+                                    queue(w, Job::Resize(channel, leds));
                                 }
                             }
                         }
                         Ok(Control::Ping { id }) => {
-                            let _ = out.send(Outgoing::Reply(Reply::Pong { id, clock_micros: micros(SystemTime::now()) + shared.config.clock_skew_micros }));
+                            let _ = tell(&out, Outgoing::Reply(Reply::Pong { id, clock_micros: micros(SystemTime::now()) + shared.config.clock_skew_micros }));
                         }
                         Ok(Control::AudioStart { stream, source, rate, codec }) => {
                             if let Some(old) = recordings.remove(&stream) {
                                 old.abort();
                             }
                             if !shared.config.allow_audio {
-                                let _ = out.send(Outgoing::Reply(Reply::AudioFailed { stream, reason: "this slave does not share its sound".into() }));
+                                let _ = tell(&out, Outgoing::Reply(Reply::AudioFailed { stream, reason: "this slave does not share its sound".into() }));
                             } else {
                                 // the master's choice if this slave knows it, else the smallest one it does
                                 let codec = audio::Codec::from_byte(codec).unwrap_or(audio::Codec::Adpcm);
@@ -482,6 +645,7 @@ async fn connection(socket: TcpStream, peer: SocketAddr, shared: Arc<Shared>, mu
         }
     }
     shared.masters.lock().unwrap().retain(|m| *m != id);
+    reader.abort();
     drop(out);
     let _ = writer.await;
     debug!(%peer, "remote control: a master left");

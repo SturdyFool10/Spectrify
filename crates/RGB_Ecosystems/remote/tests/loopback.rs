@@ -316,3 +316,44 @@ async fn computers_that_disagree_about_the_time_still_change_together() {
     assert!(apart < Duration::from_millis(40), "the two changed {apart:?} apart ({a_at:?} and {b_at:?})");
     assert!(a_at > Duration::from_millis(350) && a_at < Duration::from_millis(550), "at {a_at:?}");
 }
+
+#[tokio::test]
+async fn the_slave_knows_how_long_it_has_been_since_a_master_told_a_light_anything() {
+    let (dev, _) = fake("a");
+    let s = slave(None, vec![dev]).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let st = s.state();
+    assert_eq!(st.commands, 0);
+    assert!(st.idle >= Duration::from_millis(300), "{:?}", st.idle);
+    // looking at the list is not a command
+    let mut devices = backend(&s, None).discover(Duration::from_secs(2)).await.unwrap();
+    assert_eq!(s.state().commands, 0);
+    // claiming one is
+    devices[0].connect().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let st = s.state();
+    assert!(st.commands >= 1 && st.idle < Duration::from_millis(250), "{st:?}");
+    devices[0].submit(&pixels(3)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(s.state().commands >= 2);
+}
+
+#[tokio::test]
+async fn the_slave_can_say_what_each_light_is_showing() {
+    let (dev, _) = fake("a");
+    let s = slave(None, vec![dev]).await;
+    assert!(s.looks()[0].channels.is_empty(), "nothing shown yet");
+    let mut devices = backend(&s, None).discover(Duration::from_secs(2)).await.unwrap();
+    devices[0].connect().await.unwrap();
+    let red = Submission { frames: vec![ChannelFrame { channel: 0, pixels: Pixels::Rgb(vec![[255, 0, 0], [0, 255, 0], [0, 0, 255]]) }], at: None };
+    devices[0].submit(&red).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let look = &s.looks()[0];
+    let c = &look.channels[&0];
+    assert_eq!(look.device, "a");
+    assert!(c[0].r > 0.99 && c[0].g < 0.01 && c[1].g > 0.99 && c[2].b > 0.99, "{c:?}");
+    // switched off: dark whatever it was last given
+    devices[0].set_power(false).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(s.looks()[0].channels[&0].iter().all(|c| c.r + c.g + c.b == 0.0));
+}

@@ -108,24 +108,27 @@ impl Gui {
         }
     }
 
-    /// The whole of the Remote Control section.
-    pub(crate) fn remote_control_section(&mut self, ui: &mut Ui<'_>, root: &Value, next: &mut Value, changed: &mut bool) {
+    /// The token this computer asks for: the box with Copy over its right end and Generate Token under it.
+    pub(crate) fn rc_token_box(&mut self, ui: &mut Ui<'_>, next: &mut Value, changed: &mut bool) {
+        let p = self.pal.clone();
+        let current = self.settings.remote_control.token.clone();
+        self.token_row(ui, next, changed, "rc.token", "remote_control.token", "Token", &current, true);
+        label(ui, "Give this token to the computer that will control this one (Copy it and paste it there).", 11, p.text_muted);
+    }
+
+    /// The token tried on computers that are found on the network (when looking for them is on).
+    pub(crate) fn rc_find_token(&mut self, ui: &mut Ui<'_>, next: &mut Value, changed: &mut bool) {
+        if !self.settings.remote_control.find_on_network {
+            return;
+        }
+        let current = self.settings.remote_control.find_token.clone();
+        self.token_row(ui, next, changed, "rc.find_token", "remote_control.find_token", "Token for computers found", &current, false);
+    }
+
+    /// The computers controlled from here: a card each, and Add a computer.
+    pub(crate) fn rc_computers(&mut self, ui: &mut Ui<'_>, next: &mut Value, changed: &mut bool) {
         let p = self.pal.clone();
         let rc: RemoteControlSettings = self.settings.remote_control.clone();
-        label(ui, "LET ANOTHER COMPUTER CONTROL THIS ONE", 11, p.text_muted);
-        label(ui, "While this is on, this computer runs no effects of its own: it shows what the computer that controls it sends.", 12, p.text_muted);
-        for k in ["allow_control", "name", "port", "advertise", "audio"] {
-            *changed |= self.setting_field(ui, root, next, &format!("remote_control.{k}"));
-        }
-        self.token_row(ui, next, changed, "rc.token", "remote_control.token", "Token", &rc.token, true);
-        label(ui, "Give this token to the computer that will control this one (Copy it and paste it there).", 11, p.text_muted);
-
-        label(ui, "CONTROL OTHER COMPUTERS", 11, p.text_muted);
-        label(ui, "Their lights are drawn on this canvas and what they show is computed here. They stay in your layout, with their settings, while a computer is off or away.", 12, p.text_muted);
-        *changed |= self.setting_field(ui, root, next, "remote_control.find_on_network");
-        if rc.find_on_network {
-            self.token_row(ui, next, changed, "rc.find_token", "remote_control.find_token", "Token for computers found", &rc.find_token, false);
-        }
         let mut computers = rc.computers.clone();
         let mut edited = false;
         let mut remove = None;

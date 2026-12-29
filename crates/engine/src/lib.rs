@@ -91,6 +91,8 @@ struct State {
     /// Where the editor's pointer is, for effects that follow it (also shared, for the same reason).
     pointer: Arc<Mutex<(Option<[f32; 2]>, bool)>>,
     warned: std::collections::HashSet<String>,
+    /// Effects that failed to compile when first used: not tried again every frame (a compile is slow and costs memory) until a new version is registered.
+    failed: std::collections::HashSet<String>,
 }
 
 #[derive(Clone)]
@@ -150,6 +152,7 @@ impl Engine {
             preview: Arc::default(),
             pointer: Arc::default(),
             warned: Default::default(),
+            failed: Default::default(),
         };
         // The standard effects are listed now and compiled the first time a scene uses them (each one is a Slang compile
         // plus a JIT, so doing all of them up front would cost seconds of start-up for effects nobody asked for).
@@ -238,6 +241,7 @@ impl Engine {
         let mut s = self.state.lock().unwrap();
         // compile first, replace only on success: a broken edit leaves the running version alone
         let handle = s.compile_and_load(&program)?;
+        s.failed.remove(&program.id);
         s.programs.insert(program.id.clone(), Loaded { program: program.clone(), handle: Some(handle) });
         s.dirty = true;
         Ok(program)
@@ -405,11 +409,17 @@ impl State {
     /// Compile and load a known effect that has not been used yet.
     fn ensure_loaded(&mut self, id: &str) -> Result<(), EngineError> {
         let Some(loaded) = self.programs.get(id) else { return Ok(()) };
-        if loaded.handle.is_some() {
+        if loaded.handle.is_some() || self.failed.contains(id) {
             return Ok(());
         }
         let program = loaded.program.clone();
-        let handle = self.compile_and_load(&program)?;
+        let handle = match self.compile_and_load(&program) {
+            Ok(h) => h,
+            Err(e) => {
+                self.failed.insert(id.to_string());
+                return Err(e);
+            }
+        };
         if let Some(l) = self.programs.get_mut(id) {
             l.handle = Some(handle);
         }

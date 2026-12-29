@@ -169,7 +169,7 @@ fn file_stamp(path: &std::path::Path) -> Option<std::time::SystemTime> {
 }
 
 /// Where the user's shaders live: the folder in the settings, else `effects` next to the configuration.
-fn shaders_dir(settings: &Settings) -> PathBuf {
+pub(crate) fn shaders_dir(settings: &Settings) -> PathBuf {
     if settings.shaders.folder.trim().is_empty() {
         config::Config::default_path().ok().and_then(|p| config::Config::load(&p).ok()).and_then(|c| c.user_effects_dir().ok()).unwrap_or_else(|| PathBuf::from("effects"))
     } else {
@@ -290,6 +290,13 @@ impl Gui {
         };
         for p in &problems {
             tracing::warn!("{p}");
+        }
+        // the start-up entry is put right if the program was moved since it was written
+        if gui.settings.startup.launch_at_login && !crate::startup::is_current(&gui.settings.startup) {
+            match crate::startup::apply(&gui.settings.startup) {
+                Ok(said) => tracing::info!("{said}"),
+                Err(e) => tracing::warn!("{e}"),
+            }
         }
         gui.scan();
         if gui.settings.remote_control.allow_control {
@@ -520,6 +527,10 @@ impl Gui {
             self.stop_live();
             self.start_live();
         }
+        // starting with the computer: the system's own list is written or cleared to match, now
+        if old.startup != new.startup {
+            self.status = crate::startup::apply(&new.startup).unwrap_or_else(|e| e);
+        }
         // what is lent to others: only a change there (not to the computers that are controlled from here) restarts it
         let lent = |s: &Settings| {
             let r = &s.remote_control;
@@ -641,7 +652,15 @@ impl Gui {
         devices.remote_auto = false;
         devices.remote_token = None;
         let name = if s.name.trim().is_empty() { computer_name() } else { s.name.trim().to_string() };
-        let mut config = backends::remote::SlaveConfig::new(name);
+        let mut config = backends::remote::SlaveConfig::new(name.clone());
+        let mut s = s;
+        if self.settings.remote_control.ensure_id(&name) {
+            if let Err(e) = self.settings.save(&self.settings_path) {
+                tracing::warn!("could not save gui.json: {e}");
+            }
+            s.id = self.settings.remote_control.id.clone();
+        }
+        config.id = s.id.trim().to_string();
         config.bind = ([0, 0, 0, 0], s.port).into();
         config.token = Some(s.token.clone()).filter(|t| !t.is_empty());
         config.advertise = s.advertise;
@@ -655,9 +674,31 @@ impl Gui {
         });
     }
 
+    /// What the lights another computer is driving show now, laid out as the canvas draws them, by `(fixture, zone name)` like [`Live::colours`].
+    /// Lights that have not been told anything yet are left out and so keep their plain colour.
+    fn driven_colours(&self) -> Colours {
+        let Some(slave) = &self.slave else { return Colours::default() };
+        let looks: std::collections::HashMap<String, backends::remote::DeviceLook> = slave.looks().into_iter().map(|l| (l.device.clone(), l)).collect();
+        let pixel = |fixture: &str, channel: usize, pixel: usize| looks.get(fixture).and_then(|l| l.channels.get(&channel)).and_then(|c| c.get(pixel)).copied();
+        let mut out = Colours::default();
+        for object in &self.ws.editor.canvas.objects {
+            for zone in &object.zones {
+                let leds: Vec<Option<rgb::Color>> = match &zone.group {
+                    Some(g) => g.members.iter().map(|m| pixel(&m.fixture, m.channel, m.pixel)).collect(),
+                    None => (0..zone.layout.len()).map(|i| pixel(&object.fixture, zone.channel, zone.pixel(i))).collect(),
+                };
+                if leds.iter().any(Option::is_some) {
+                    out.insert((object.fixture.clone(), zone.name.clone()), leds.into_iter().map(|c| c.unwrap_or(rgb::Color::BLACK)).collect());
+                }
+            }
+        }
+        out
+    }
+
     fn stop_slave(&mut self) {
         self.slave_starting = None;
         if self.slave.take().is_some() {
+            self.colours.clear();
             self.status = "Remote Control is off.".into();
         }
     }
@@ -729,6 +770,12 @@ impl Gui {
             self.colours = live.colours();
             // the lights move on their own: keep drawing them
             ui.engine().request_redraw();
+        } else if self.slave.is_some() {
+            // the lights are another computer's: draw what it is showing on them
+            self.colours = self.driven_colours();
+            if !self.colours.is_empty() {
+                ui.engine().request_redraw();
+            }
         }
         self.advance_helper();
         self.advance_slave();

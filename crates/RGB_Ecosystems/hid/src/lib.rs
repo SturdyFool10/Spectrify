@@ -46,7 +46,9 @@ pub struct HidLight {
 
 impl HidLight {
     pub fn id(&self) -> String {
-        format!("hid:{:04x}:{:04x}:{}", self.vendor_id, self.product_id, self.serial.clone().unwrap_or_else(|| self.path.to_string_lossy().into_owned()))
+        // a serial number is the same wherever it is plugged in; without one, the USB port is as close as there is
+        let place = self.serial.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| location(&self.path.to_string_lossy()));
+        format!("hid:{:04x}:{:04x}:{}", self.vendor_id, self.product_id, place)
     }
 
     pub fn describe(&self) -> String {
@@ -63,6 +65,30 @@ impl HidLight {
         };
         format!("{} [{:04x}:{:04x}] {}", self.name, self.vendor_id, self.product_id, what)
     }
+}
+
+/// Where a device without a serial number is plugged in, in a form that is the same after a reboot. `/dev/hidraw3` is numbered in the order the
+/// system happened to find things, so on Linux the USB port and interface (`1-3:1.0`) are used instead; elsewhere, and if that cannot be found,
+/// the path is as good as there is.
+pub fn location(path: &str) -> String {
+    #[cfg(target_os = "linux")]
+    if let Some(name) = path.strip_prefix("/dev/hidraw") {
+        if let Ok(real) = std::fs::canonicalize(format!("/sys/class/hidraw/hidraw{name}/device")) {
+            if let Some(port) = usb_port_of(&real.to_string_lossy()) {
+                return port.to_string();
+            }
+        }
+    }
+    path.to_string()
+}
+
+/// The `bus-port.port:config.interface` part of a sysfs path (`.../usb1/1-3/1-3.2:1.0/0003:0B05:19AF.0004` gives `1-3.2:1.0`).
+pub fn usb_port_of(sysfs: &str) -> Option<&str> {
+    sysfs.split('/').rev().find(|part| {
+        let Some((port, interface)) = part.split_once(':') else { return false };
+        let numbers = |s: &str, sep: char| !s.is_empty() && s.split(sep).all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        port.split_once('-').is_some_and(|(bus, ports)| numbers(bus, '.') && numbers(ports, '.')) && numbers(interface, '.')
+    })
 }
 
 pub fn opener(path: CString) -> Opener {
@@ -180,3 +206,20 @@ impl Backend for HidBackend {
 
 #[cfg(test)]
 mod testing;
+
+#[cfg(test)]
+mod location_tests {
+    use super::*;
+
+    #[test]
+    fn the_usb_port_is_found_in_a_sysfs_path() {
+        assert_eq!(usb_port_of("/sys/devices/pci0000:00/0000:00:14.0/usb1/1-3/1-3.2:1.0/0003:0B05:19AF.0004"), Some("1-3.2:1.0"));
+        assert_eq!(usb_port_of("/sys/devices/pci0000:00/0000:00:14.0/usb1/1-3/1-3:1.1/0003:0B05:19AF.0005"), Some("1-3:1.1"));
+        assert_eq!(usb_port_of("/sys/devices/virtual/misc/uhid/0005:046D:B34E.0001"), None);
+    }
+
+    #[test]
+    fn a_path_that_is_not_hidraw_is_kept_as_it_is() {
+        assert_eq!(location("DevSrvsID:4294967296"), "DevSrvsID:4294967296");
+    }
+}

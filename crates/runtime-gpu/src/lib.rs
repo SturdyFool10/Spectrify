@@ -356,8 +356,12 @@ impl GpuHost {
             enc.copy_buffer_to_buffer(s.state, s.state_readback, &BufferCopy { src_offset: 0, dst_offset: 0, size: out_bytes });
         }
         let cb = enc.finish().map_err(|e| format!("finish: {e:?}"))?;
-        rhi.submit(&[cb]).map_err(|e| format!("submit: {e:?}"))?;
+        let submitted = rhi.submit(&[cb]).map_err(|e| format!("submit: {e:?}"));
         rhi.wait_idle();
+        // a command buffer is not freed by running it: one is left behind by every dispatch unless it is destroyed (this grew the process by
+        // tens of kilobytes a frame, which a lamp running for hours turns into an out-of-memory kill)
+        rhi.destroy_command_buffer(cb);
+        submitted?;
         let floats = |bytes: &[u8]| bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect::<Vec<f32>>();
         let colors = {
             let mapped = rhi.map_buffer(s.readback).map_err(|e| format!("map readback: {e:?}"))?;

@@ -215,3 +215,31 @@ fn sound_effects_hear_the_sound_on_a_device_as_on_the_cpu() {
         assert!(close(&oc, &og, 2e-3), "{id}: the device does not hear what the CPU hears: {:?} vs {:?}", oc[10], og[10]);
     }
 }
+
+/// What the process holds, in kB (Linux; 0 elsewhere, which skips the check).
+fn resident_kb() -> u64 {
+    std::fs::read_to_string("/proc/self/statm").ok().and_then(|s| s.split_whitespace().nth(1).and_then(|n| n.parse::<u64>().ok())).map_or(0, |pages| pages * 4)
+}
+
+#[test]
+fn running_an_effect_for_tens_of_thousands_of_frames_does_not_grow_the_process() {
+    let Some(device) = any_device() else { return eprintln!("skipped: no GPU can make a device without a window") };
+    let plan = plan();
+    let mut gpu = DeviceRuntime::new(device);
+    let (compiled, params) = compile("meteor");
+    let handle = gpu.load(&compiled).unwrap();
+    let (mut state, mut out) = (Vec::new(), Vec::new());
+    let mut run = |frames: usize| {
+        for f in 0..frames {
+            gpu.evaluate(handle, &plan, &inputs(f as f32 * 0.016), &params, &mut state, &mut out).unwrap();
+        }
+    };
+    // the first frames set up buffers, pipelines and caches: let those settle before looking
+    run(300);
+    let before = resident_kb();
+    run(20_000);
+    let after = resident_kb();
+    // This measures the whole test process, and the other tests of this file run beside it, so it looks for what they cannot add: a command
+    // buffer left behind by every frame was about 25 kB each, half a gigabyte over this run.
+    assert!(before == 0 || after < before + 150_000, "20000 frames grew the process from {before} kB to {after} kB");
+}

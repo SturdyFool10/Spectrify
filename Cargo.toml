@@ -75,7 +75,7 @@ engine = { path = "crates/engine" }
 # Its sturdy-sys build script compiles the C++ engine once per version+configuration into the global SturdyEngine store
 # (~/.local/share/SturdyEngine, see SturdyEngine5/plans/engine-store.md) and every project that asks for the same
 # configuration reuses it, so a fresh `target/` here never recompiles the engine.
-sturdy = { git = "https://github.com/sturdyfool10/sturdyengine5", rev = "90b9327df73dbeb55e26ed621e29e7be026053c4" }
+sturdy = { git = "https://github.com/sturdyfool10/sturdyengine5", rev = "57c43d75b625bd35c0652463659342c2b6327df3" }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
