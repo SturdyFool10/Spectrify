@@ -69,12 +69,13 @@ effects = { path = "crates/effects" }
 config = { path = "crates/config" }
 engine = { path = "crates/engine" }
 
-# The engine, from its repository. Cargo.lock pins the exact commit, so everyone builds the same engine; `cargo update -p sturdy` moves it to the newest
-# commit of the branch. To work on the engine and this together, point at a local checkout without touching this file: see `.cargo/config.toml.example`.
+# The engine, from its repository, at an exact commit: everyone builds the same engine. To move to a newer one, change `rev` (a commit that is pushed to
+# the engine's main branch) and run `cargo update -p sturdy`. To work on the engine and this together, point at a local checkout without touching this
+# file: see `.cargo/config.toml.example`.
 # Its sturdy-sys build script compiles the C++ engine once per version+configuration into the global SturdyEngine store
 # (~/.local/share/SturdyEngine, see SturdyEngine5/plans/engine-store.md) and every project that asks for the same
 # configuration reuses it, so a fresh `target/` here never recompiles the engine.
-sturdy = { git = "https://github.com/sturdyfool10/sturdyengine5", branch = "main" }
+sturdy = { git = "https://github.com/sturdyfool10/sturdyengine5", rev = "90b9327df73dbeb55e26ed621e29e7be026053c4" }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
