@@ -1,0 +1,4 @@
+# Copy this to `.cargo/config.toml` (which is not committed) to build against a local checkout of the engine instead of the one on GitHub.
+# Change the path to where the engine is on this computer.
+[patch."https://github.com/sturdyfool10/sturdyengine5"]
+sturdy = { path = "/mnt/E/Projects/SturdyEngine5/Rust/sturdy" }

@@ -69,13 +69,12 @@ effects = { path = "crates/effects" }
 config = { path = "crates/config" }
 engine = { path = "crates/engine" }
 
-# The engine. A local path while its CPU shader targets (Shader::host_callable, TargetFormat::HostCallable) are not committed;
-# once they are, pin the commit again: sturdy = { git = "https://github.com/sturdyfool10/sturdyengine5", rev = "<commit>" }.
-# (Until now this was pinned to an exact commit.) Its sturdy-sys build script
-# compiles the C++ engine once per version+configuration into the global SturdyEngine store
+# The engine, from its repository. Cargo.lock pins the exact commit, so everyone builds the same engine; `cargo update -p sturdy` moves it to the newest
+# commit of the branch. To work on the engine and this together, point at a local checkout without touching this file: see `.cargo/config.toml.example`.
+# Its sturdy-sys build script compiles the C++ engine once per version+configuration into the global SturdyEngine store
 # (~/.local/share/SturdyEngine, see SturdyEngine5/plans/engine-store.md) and every project that asks for the same
 # configuration reuses it, so a fresh `target/` here never recompiles the engine.
-sturdy = { path = "/mnt/E/Projects/SturdyEngine5/Rust/sturdy" }
+sturdy = { git = "https://github.com/sturdyfool10/sturdyengine5", branch = "main" }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

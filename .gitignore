@@ -39,3 +39,6 @@ flamegraph*.svg
 *~
 .DS_Store
 Thumbs.db
+
+# local overrides of cargo (a path to a local engine checkout)
+/.cargo/config.toml
