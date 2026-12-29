@@ -1,0 +1,20 @@
+[package]
+name = "yeelight"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Yeelight bulbs and light strips: LAN control over TCP JSON-RPC, SSDP discovery, music mode for fast updates"
+
+[dependencies]
+rgb.workspace = true
+discovery.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+async-trait.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

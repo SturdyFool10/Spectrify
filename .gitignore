@@ -1,0 +1,41 @@
+# Build output (cargo, including the alternative target directories under it, e.g. target/x86-64 for a baseline-CPU build)
+/target/
+**/*.rs.bk
+
+/docs/
+/ARCHITECTURE.md
+
+# What running the project makes
+# the engine's caches (compiled shaders and pipelines, compressed textures)
+/.cache/
+**/.cache/
+# the editor's and the lights' files, if the program is run with its folder as the configuration folder
+/gui.json
+/workspace.json
+/config.json
+/remote-computers.json
+/user_effects/
+# logs, crash dumps and profiles
+*.log
+core
+core.*
+*.core
+vgcore.*
+perf.data*
+*.profraw
+*.profdata
+flamegraph*.svg
+# screenshots and recordings taken while trying the window
+/screenshots/
+/shot*.png
+# archives
+*.zip
+
+# Editors and systems (the shared Zed tasks and debug setups in .zed/ are kept; personal settings are not)
+/.zed/settings.json
+/.idea/
+/.vscode/
+*.swp
+*~
+.DS_Store
+Thumbs.db

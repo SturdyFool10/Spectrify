@@ -1,0 +1,18 @@
+[package]
+name = "config"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Persistent configuration: the canvas layout, scenes and per-device settings as JSON"
+
+[dependencies]
+canvas.workspace = true
+effects.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+directories.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+rgb.workspace = true

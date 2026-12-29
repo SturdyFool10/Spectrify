@@ -1,0 +1,87 @@
+[package]
+name = "backends"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Every RGB backend behind one feature each; platform-only backends are only pulled in on their platform"
+
+[features]
+default = ["all"]
+all = ["coolers", "corsair", "dmx", "dynamic-lighting", "elgato", "gpu", "govee", "hid", "homeassistant", "hue", "hyperion", "laptops", "lifx", "linux-leds", "logitech", "matter", "midi", "motherboard", "mqtt", "nanoleaf", "nightdriver", "openrgb", "osc", "pixelblaze", "razer", "remote", "serial", "steelseries", "tplink", "tuya", "twinkly", "wiz", "wled", "wooting", "yeelight"]
+coolers = ["dep:coolers"]
+corsair = ["dep:corsair"]
+dmx = ["dep:dmx"]
+dynamic-lighting = ["dep:dynamic-lighting"]
+elgato = ["dep:elgato"]
+govee = ["dep:govee"]
+gpu = ["dep:gpu"]
+hid = ["dep:hid"]
+homeassistant = ["dep:homeassistant"]
+hue = ["dep:hue"]
+hyperion = ["dep:hyperion"]
+laptops = ["dep:laptops"]
+lifx = ["dep:lifx"]
+linux-leds = ["dep:linux-leds"]
+logitech = ["dep:logitech"]
+matter = ["dep:matter"]
+midi = ["dep:midi"]
+motherboard = ["dep:motherboard"]
+mqtt = ["dep:mqtt"]
+nanoleaf = ["dep:nanoleaf"]
+nightdriver = ["dep:nightdriver"]
+openrgb = ["dep:openrgb"]
+osc = ["dep:osc"]
+pixelblaze = ["dep:pixelblaze"]
+razer = ["dep:razer"]
+remote = ["dep:remote"]
+serial = ["dep:serial"]
+steelseries = ["dep:steelseries"]
+tplink = ["dep:tplink"]
+tuya = ["dep:tuya"]
+twinkly = ["dep:twinkly"]
+wiz = ["dep:wiz"]
+wled = ["dep:wled"]
+wooting = ["dep:wooting"]
+yeelight = ["dep:yeelight"]
+
+[dependencies]
+rgb.workspace = true
+coolers = { workspace = true, optional = true }
+dmx = { workspace = true, optional = true }
+elgato = { workspace = true, optional = true }
+govee = { workspace = true, optional = true }
+gpu = { workspace = true, optional = true }
+hid = { workspace = true, optional = true }
+homeassistant = { workspace = true, optional = true }
+hue = { workspace = true, optional = true }
+hyperion = { workspace = true, optional = true }
+laptops = { workspace = true, optional = true }
+lifx = { workspace = true, optional = true }
+matter = { workspace = true, optional = true }
+midi = { workspace = true, optional = true }
+mqtt = { workspace = true, optional = true }
+nanoleaf = { workspace = true, optional = true }
+nightdriver = { workspace = true, optional = true }
+openrgb = { workspace = true, optional = true }
+osc = { workspace = true, optional = true }
+pixelblaze = { workspace = true, optional = true }
+razer = { workspace = true, optional = true }
+remote = { workspace = true, optional = true }
+serial = { workspace = true, optional = true }
+steelseries = { workspace = true, optional = true }
+tplink = { workspace = true, optional = true }
+tuya = { workspace = true, optional = true }
+twinkly = { workspace = true, optional = true }
+wiz = { workspace = true, optional = true }
+wled = { workspace = true, optional = true }
+wooting = { workspace = true, optional = true }
+corsair = { workspace = true, optional = true }
+dynamic-lighting = { workspace = true, optional = true }
+logitech = { workspace = true, optional = true }
+motherboard = { workspace = true, optional = true }
+yeelight = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+linux-leds = { workspace = true, optional = true }
+

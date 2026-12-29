@@ -1,0 +1,55 @@
+// Debugger scenarios. Only builds that carry debug info are offered here: `dev` (line tables: breakpoints and backtraces) and
+// `debugging` (full: variables and types too, see [profile.debugging] in Cargo.toml). A release build has none, so it is not listed.
+// Each one builds first through the matching task in tasks.json.
+[
+  {
+    "label": "gui (debugging: full debug info)",
+    "adapter": "CodeLLDB",
+    "request": "launch",
+    "build": "build gui (debugging)",
+    "program": "$ZED_WORKTREE_ROOT/target/debugging/spectrify-gui",
+    "cwd": "$ZED_WORKTREE_ROOT"
+  },
+  {
+    "label": "gui with the demo layout (debugging)",
+    "adapter": "CodeLLDB",
+    "request": "launch",
+    "build": "build gui (debugging)",
+    "program": "$ZED_WORKTREE_ROOT/target/debugging/spectrify-gui",
+    "cwd": "$ZED_WORKTREE_ROOT",
+    "env": { "SPECTRIFY_GUI_DEMO": "1" }
+  },
+  {
+    "label": "gui (dev: line tables only)",
+    "adapter": "CodeLLDB",
+    "request": "launch",
+    "build": "build gui (dev)",
+    "program": "$ZED_WORKTREE_ROOT/target/debug/spectrify-gui",
+    "cwd": "$ZED_WORKTREE_ROOT"
+  },
+  {
+    "label": "spectrify (debugging: full debug info)",
+    "adapter": "CodeLLDB",
+    "request": "launch",
+    "build": "build spectrify (debugging)",
+    "program": "$ZED_WORKTREE_ROOT/target/debugging/spectrify",
+    "cwd": "$ZED_WORKTREE_ROOT"
+  },
+  {
+    "label": "spectrify list devices (debugging)",
+    "adapter": "CodeLLDB",
+    "request": "launch",
+    "build": "build spectrify (debugging)",
+    "program": "$ZED_WORKTREE_ROOT/target/debugging/spectrify",
+    "args": ["--list-devices"],
+    "cwd": "$ZED_WORKTREE_ROOT"
+  },
+  {
+    "label": "spectrify (dev: line tables only)",
+    "adapter": "CodeLLDB",
+    "request": "launch",
+    "build": "build spectrify (dev)",
+    "program": "$ZED_WORKTREE_ROOT/target/debug/spectrify",
+    "cwd": "$ZED_WORKTREE_ROOT"
+  }
+]

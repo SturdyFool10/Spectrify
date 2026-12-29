@@ -1,0 +1,17 @@
+[package]
+name = "runtime-cpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Effect runtime that evaluates programs on the CPU: native code from Slang, or an interpreter"
+
+[dependencies]
+effects.workspace = true
+canvas.workspace = true
+shader-cpu.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+slang.workspace = true
+rgb.workspace = true

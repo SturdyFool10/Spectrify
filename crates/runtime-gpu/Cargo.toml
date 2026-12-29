@@ -1,0 +1,30 @@
+[package]
+name = "runtime-gpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Effect runtime that evaluates programs as compute shaders on the GPU through the engine's RHI"
+
+[dependencies]
+effects.workspace = true
+canvas.workspace = true
+sturdy.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+slang.workspace = true
+runtime-cpu.workspace = true
+rgb.workspace = true
+
+[[test]]
+name = "gpu"
+harness = false
+
+[[test]]
+name = "probe"
+harness = false
+
+[[test]]
+name = "bench"
+harness = false

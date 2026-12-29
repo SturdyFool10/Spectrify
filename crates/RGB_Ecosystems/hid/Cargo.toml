@@ -1,0 +1,19 @@
+[package]
+name = "hid"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Direct USB HID lighting: the vendor-neutral HID LampArray standard (usage page 0x59) plus vendor protocols, over hidapi on every OS"
+
+[dependencies]
+rgb.workspace = true
+hidapi.workspace = true
+tokio.workspace = true
+bytes.workspace = true
+async-trait.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true }

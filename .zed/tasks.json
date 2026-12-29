@@ -1,0 +1,94 @@
+// Tasks for running and building Spectrify. Run one with `task: spawn` in Zed.
+// The debugger scenarios in debug.json build through the "build ... (debugging)" tasks here.
+[
+  {
+    "label": "run gui",
+    "command": "cargo",
+    "args": ["run", "-p", "gui", "--bin", "spectrify-gui"],
+    "use_new_terminal": false,
+    "allow_concurrent_runs": false,
+    "reveal": "always"
+  },
+  {
+    "label": "run gui (release)",
+    "command": "cargo",
+    "args": ["run", "--release", "-p", "gui", "--bin", "spectrify-gui"],
+    "allow_concurrent_runs": false,
+    "reveal": "always"
+  },
+  {
+    "label": "run gui with the demo layout",
+    "command": "cargo",
+    "args": ["run", "-p", "gui", "--bin", "spectrify-gui"],
+    "env": { "SPECTRIFY_GUI_DEMO": "1" },
+    "allow_concurrent_runs": false,
+    "reveal": "always"
+  },
+  {
+    "label": "run spectrify",
+    "command": "cargo",
+    "args": ["run", "-p", "spectrify"],
+    "allow_concurrent_runs": false,
+    "reveal": "always"
+  },
+  {
+    "label": "run spectrify (release)",
+    "command": "cargo",
+    "args": ["run", "--release", "-p", "spectrify"],
+    "allow_concurrent_runs": false,
+    "reveal": "always"
+  },
+  {
+    "label": "list devices",
+    "command": "cargo",
+    "args": ["run", "--release", "-p", "spectrify", "--", "--list-devices"],
+    "reveal": "always"
+  },
+  {
+    "label": "build gui (debugging)",
+    "command": "cargo",
+    "args": ["build", "--profile", "debugging", "-p", "gui", "--bin", "spectrify-gui"],
+    "reveal": "silent",
+    "hide": "on_success"
+  },
+  {
+    "label": "build spectrify (debugging)",
+    "command": "cargo",
+    "args": ["build", "--profile", "debugging", "-p", "spectrify"],
+    "reveal": "silent",
+    "hide": "on_success"
+  },
+  {
+    "label": "build gui (dev)",
+    "command": "cargo",
+    "args": ["build", "-p", "gui", "--bin", "spectrify-gui"],
+    "reveal": "silent",
+    "hide": "on_success"
+  },
+  {
+    "label": "build spectrify (dev)",
+    "command": "cargo",
+    "args": ["build", "-p", "spectrify"],
+    "reveal": "silent",
+    "hide": "on_success"
+  },
+  {
+    "label": "check workspace",
+    "command": "cargo",
+    "args": ["check", "--workspace", "--all-targets"],
+    "reveal": "always"
+  },
+  {
+    "label": "test workspace",
+    "command": "cargo",
+    "args": ["test", "--workspace"],
+    "env": { "SPECTRIFY_SKIP_GPU_TESTS": "1" },
+    "reveal": "always"
+  },
+  {
+    "label": "clippy",
+    "command": "cargo",
+    "args": ["clippy", "--workspace", "--all-targets"],
+    "reveal": "always"
+  }
+]

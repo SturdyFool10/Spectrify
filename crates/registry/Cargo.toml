@@ -1,0 +1,16 @@
+[package]
+name = "registry"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Builds the backend registry from the `devices` section of the configuration"
+
+[dependencies]
+rgb.workspace = true
+backends.workspace = true
+config.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

@@ -1,0 +1,15 @@
+[package]
+name = "audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Audio-reactive input: capture, spectrum bands and beat detection"
+
+[dependencies]
+rgb.workspace = true
+cpal.workspace = true
+rustfft.workspace = true
+tokio.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

@@ -1,0 +1,15 @@
+[package]
+name = "wooting"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Wooting keyboards through the Wooting RGB SDK (Windows/macOS/Linux)"
+
+[dependencies]
+rgb.workspace = true
+wooting-rgb.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+async-trait.workspace = true
+tokio.workspace = true

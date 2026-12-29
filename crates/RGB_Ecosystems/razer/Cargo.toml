@@ -1,0 +1,25 @@
+[package]
+name = "razer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Razer Chroma"
+
+[dependencies]
+rgb.workspace = true
+reqwest.workspace = true
+hidapi.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+async-trait.workspace = true
+
+# OpenRazer's D-Bus daemon on Linux (not implemented yet)
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

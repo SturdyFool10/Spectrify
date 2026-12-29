@@ -1,0 +1,36 @@
+[package]
+name = "gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "The Spectrify editor: a dot-grid canvas to place hardware on, split strips into blocks, and assign layers to zones"
+
+[lib]
+name = "gui"
+
+[[bin]]
+name = "spectrify-gui"
+path = "src/main.rs"
+
+[dependencies]
+getrandom = "0.3"
+async-trait.workspace = true
+sturdy.workspace = true
+rgb.workspace = true
+canvas.workspace = true
+effects.workspace = true
+engine.workspace = true
+runtime-cpu.workspace = true
+runtime-gpu.workspace = true
+slang.workspace = true
+backends.workspace = true
+config.workspace = true
+registry.workspace = true
+audio.workspace = true
+logger.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+anyhow.workspace = true

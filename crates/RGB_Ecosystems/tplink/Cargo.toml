@@ -1,0 +1,25 @@
+[package]
+name = "tplink"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "TP-Link Tapo lights and light strips"
+
+[features]
+# Off by default: `tapo` forces reqwest's rustls backend, which builds aws-lc-sys (needs CMake/NASM on Windows).
+# Everything else in the workspace is pure Rust or ring. Enable when Tapo support is being written.
+tapo = ["dep:tapo"]
+
+[dependencies]
+rgb.workspace = true
+tapo = { workspace = true, optional = true }
+tokio.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+async-trait.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+serde_json.workspace = true

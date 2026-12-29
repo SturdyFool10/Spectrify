@@ -1,0 +1,11 @@
+[package]
+name = "shader-cpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Runs compute shaders (WGSL, as emitted by Slang) on the CPU"
+
+[dependencies]
+naga.workspace = true
+thiserror.workspace = true

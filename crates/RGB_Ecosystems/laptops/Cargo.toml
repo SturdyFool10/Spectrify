@@ -1,0 +1,14 @@
+[package]
+name = "laptops"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Laptop lighting: zoned keyboards the Linux kernel exposes as several LEDs, composed into one device"
+
+[dependencies]
+rgb.workspace = true
+linux-leds.workspace = true
+tracing.workspace = true
+async-trait.workspace = true
+tokio.workspace = true

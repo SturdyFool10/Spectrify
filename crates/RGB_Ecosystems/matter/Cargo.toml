@@ -1,0 +1,13 @@
+[package]
+name = "matter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Matter lights (already commissioned) through the chip-tool controller"
+
+[dependencies]
+rgb.workspace = true
+tracing.workspace = true
+async-trait.workspace = true
+tokio = { workspace = true, features = ["process"] }

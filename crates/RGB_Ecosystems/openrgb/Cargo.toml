@@ -1,0 +1,18 @@
+[package]
+name = "openrgb"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "OpenRGB SDK server client (Windows/macOS/Linux): the broadest single device catalogue"
+
+[dependencies]
+rgb.workspace = true
+tokio.workspace = true
+bytes.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+async-trait.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
