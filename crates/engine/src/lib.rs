@@ -35,8 +35,63 @@ struct Loaded {
 struct Group {
     spec: EffectSpec,
     plan: SamplePlan,
-    /// The effect's per-LED memory (`//! state`), kept between frames; fresh whenever the groups are rebuilt.
+    /// The effect's per-LED memory (`//! state`), kept between frames and across a rebuild of the groups (the same effect keeps its memory).
     state: Vec<f32>,
+    warp: Warp,
+}
+
+/// Keeps an effect's motion continuous when its speed is changed.
+///
+/// Effects move by `time() * speed`: change the speed at ten minutes and the product jumps by `600 * (new - old)`, an arbitrary amount, which
+/// is the picture skipping to somewhere else. An effect with a `speed`, `rate` or `scroll` (or `period`, which divides) is instead given a
+/// clock of its own: `time() + offset`, where `offset` is changed at the moment the setting changes so that the product stays where it was.
+#[derive(Clone, Copy, Debug, Default)]
+struct Warp {
+    offset: f32,
+    /// The setting's value at the last frame.
+    last: Option<f32>,
+}
+
+/// Where in the packed parameters an effect's speed is, and whether it divides time (a `period`) rather than multiplies it.
+fn warp_param(program: &Program) -> Option<(usize, bool)> {
+    let find = |names: &[&str]| program.params.iter().find(|p| p.ty == effects::ParamType::Float && names.contains(&p.name.as_str())).map(|p| p.offset);
+    find(&["speed", "rate", "scroll"]).map(|o| (o, false)).or_else(|| find(&["period"]).map(|o| (o, true)))
+}
+
+impl Warp {
+    /// Follows the setting: when it has changed, picks the offset that keeps `time * setting` (or `time / period`) where it was at `time`.
+    fn follow(&mut self, value: f32, divides: bool, time: f32) {
+        let Some(last) = self.last.replace(value) else { return };
+        if (value - last).abs() <= f32::EPSILON * last.abs().max(1.0) {
+            return;
+        }
+        const TINY: f32 = 1.0e-4;
+        let now = time + self.offset;
+        let (from, to) = if divides { (value, last) } else { (last, value) };
+        // a setting that is, or was, nothing has no phase to keep: from nothing the clock starts over with it
+        let kept = if to.abs() < TINY {
+            now
+        } else if from.abs() < TINY {
+            0.0
+        } else {
+            (now * from / to).clamp(-effects::CLOCK_WRAP, effects::CLOCK_WRAP)
+        };
+        self.offset = kept - time;
+    }
+}
+
+/// `inputs` for an effect that has a clock of its own.
+fn warped(inputs: &FrameInputs, offset: f32) -> std::borrow::Cow<'_, FrameInputs> {
+    if offset == 0.0 {
+        return std::borrow::Cow::Borrowed(inputs);
+    }
+    let mut i = inputs.clone();
+    i.time += offset;
+    // beats are stamped on the effects' clock: they move with it, so how long ago one was stays the same
+    for t in i.audio.beat_times.iter_mut().filter(|t| **t > effects::NO_BEAT * 0.5) {
+        *t += offset;
+    }
+    std::borrow::Cow::Owned(i)
 }
 
 fn offline_zone(canvas: &Canvas, offline: &HashSet<String>, object: usize, zone: usize) -> bool {
@@ -63,6 +118,7 @@ struct LayerGroup {
     layer: Layer,
     plan: SamplePlan,
     state: Vec<f32>,
+    warp: Warp,
     key: LayerKey,
     /// How far on the layer is (`0..=1`, before its ease curve): moves towards 1 while it is enabled and 0 while not, at the pace of its ease.
     level: f32,
@@ -476,32 +532,41 @@ impl State {
             });
             keys.insert((r.object, r.zone), key);
         }
+        // an effect that was running keeps what it remembers (a meteor's trail) and its clock, whatever else about the scene changed
+        let mut old_groups: Vec<Option<Group>> = std::mem::take(&mut self.groups).into_iter().map(Some).collect();
         self.groups = specs
             .into_iter()
             .enumerate()
-            .map(|(k, spec)| Group { plan: plan.filtered(|o, z| keys.get(&(o, z)) == Some(&k)), spec, state: Vec::new() })
+            .map(|(k, spec)| {
+                let old = old_groups.iter_mut().find(|g| g.as_ref().is_some_and(|g| g.spec.program == spec.program)).and_then(Option::take);
+                let (state, warp) = old.map(|g| (g.state, g.warp)).unwrap_or_default();
+                Group { plan: plan.filtered(|o, z| keys.get(&(o, z)) == Some(&k)), spec, state, warp }
+            })
             .filter(|g| !g.plan.is_empty())
             .collect();
         let canvas = &self.canvas;
         // how far on each layer was, to carry over to its replacement: a layer switched off a moment ago is still fading
-        let mut before: Vec<Option<(LayerKey, f32)>> = self.layers.iter().map(|l| Some((l.key.clone(), l.level))).collect();
+        let mut before: Vec<Option<LayerGroup>> = std::mem::take(&mut self.layers).into_iter().map(Some).collect();
         self.layers = self
             .scene
             .layers
             .iter()
             .map(|a| {
                 let key = layer_key(a);
-                let level = before.iter_mut().find(|b| b.as_ref().is_some_and(|(k, _)| *k == key)).and_then(Option::take).map(|(_, level)| level);
+                let old = before.iter_mut().find(|b| b.as_ref().is_some_and(|l| l.key == key)).and_then(Option::take);
+                let fresh = old.is_none();
+                let (level, state, warp) = old.map(|l| (l.level, l.state, l.warp)).unwrap_or_default();
                 LayerGroup {
                     plan: plan.filtered(|o, z| {
                         let object = &canvas.objects[o];
                         a.applies_to(&object.fixture, &object.zones[z].name) && !offline_zone(canvas, &self.offline, o, z)
                     }),
                     layer: a.layer.clone(),
-                    state: Vec::new(),
+                    state,
+                    warp,
                     key,
-                    fresh: level.is_none(),
-                    level: level.unwrap_or(0.0),
+                    fresh,
+                    level,
                 }
             })
             .filter(|l| !l.plan.is_empty())
@@ -563,6 +628,20 @@ impl State {
         *self.preview.lock().unwrap() = out;
     }
 
+    /// The inputs an effect sees: the frame's, with its own clock if it has a speed setting that may have been changed (see [`Warp`]).
+    fn clock_of_effect<'a>(&self, spec: &EffectSpec, warp: &mut Warp, inputs: &'a FrameInputs, advance: bool) -> std::borrow::Cow<'a, FrameInputs> {
+        if let Some(program) = self.programs.get(&spec.program).map(|l| &l.program) {
+            if let Some((at, divides)) = warp_param(program) {
+                if advance {
+                    if let Some(value) = spec.pack(program).get(at).copied() {
+                        warp.follow(value, divides, inputs.time);
+                    }
+                }
+            }
+        }
+        warped(inputs, warp.offset)
+    }
+
     /// One colour per LED of the whole canvas for `inputs`: base effects write it, layers composite over it. `advance` says this is the frame
     /// itself, whose effects keep what they remember and whose layers fade on; if not, it is a second look at the same moment (see the turn of
     /// the clock) that changes nothing.
@@ -577,7 +656,8 @@ impl State {
                 scratch = g.state.clone();
                 &mut scratch
             };
-            if let Some(out) = self.evaluate(&g.spec, &g.plan, state, inputs) {
+            let at = self.clock_of_effect(&g.spec, &mut g.warp, inputs, advance);
+            if let Some(out) = self.evaluate(&g.spec, &g.plan, state, &at) {
                 for (p, id) in out.iter().zip(&g.plan.origin) {
                     colors[*id] = Color::new(p[0], p[1], p[2]) * p[3];
                 }
@@ -604,7 +684,8 @@ impl State {
                 scratch = l.state.clone();
                 &mut scratch
             };
-            if let Some(out) = self.evaluate(&l.layer.effect, &l.plan, state, inputs) {
+            let at = self.clock_of_effect(&l.layer.effect, &mut l.warp, inputs, advance);
+            if let Some(out) = self.evaluate(&l.layer.effect, &l.plan, state, &at) {
                 let shown = l.layer.ease.shown(l.level);
                 for (p, id) in out.iter().zip(&l.plan.origin) {
                     colors[*id] = colors[*id].blend(Color::new(p[0], p[1], p[2]), l.layer.blend, l.layer.opacity * shown * p[3]);
@@ -959,5 +1040,86 @@ mod preview_tests {
         }
         let c = first(&engine);
         assert!(c.g > 0.35 && c.g < 0.65, "easing in again: {c:?}");
+    }
+
+    fn long_strip_engine(n: usize) -> Engine {
+        let engine = Engine::new(Box::new(runtime_cpu::CpuRuntime::new(0)), 30.0).unwrap();
+        engine.edit_canvas(|c| {
+            let mut o = canvas::Object::new("strip", "dev:1");
+            o.zones.push(canvas::Zone::new("main", 0, 0, canvas::ZoneLayout::Line { count: n, length: (n - 1) as f32 }));
+            c.place(o);
+        });
+        engine
+    }
+
+    fn all_colours(engine: &Engine) -> Vec<Color> {
+        engine.colours().get(&("dev:1".to_string(), "main".to_string())).cloned().expect("drawn")
+    }
+
+    fn near(a: &[Color], b: &[Color], by: f32) -> bool {
+        a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x.r - y.r).abs() <= by && (x.g - y.g).abs() <= by && (x.b - y.b).abs() <= by)
+    }
+
+    #[test]
+    fn changing_a_speed_does_not_move_the_picture() {
+        for program in ["rainbow", "plasma", "wave", "stripes", "meteor"] {
+            let engine = long_strip_engine(40);
+            let run = |speed: f32, t: f32, dt: f32| {
+                engine.set_scene(Scene::all(EffectSpec::new(program).float("speed", speed)));
+                engine.tick(t, dt);
+                all_colours(&engine)
+            };
+            // ten minutes in, so that a change of speed would move the phase by hundreds of cycles
+            let before = run(0.5, 600.0, 0.0);
+            let after = run(0.8, 600.0, 0.0);
+            assert!(near(&before, &after, 0.02), "{program}: the picture moved when the speed changed");
+            // and from there it goes at the new speed
+            let later = run(0.8, 601.0, 0.0);
+            assert!(!near(&after, &later, 0.02), "{program}: it does not move at all");
+            // back through nothing: still no jump
+            let still = run(0.0, 601.0, 0.0);
+            let moving = run(0.6, 601.0, 0.0);
+            assert!(near(&still, &moving, 0.02) || program == "meteor", "{program}: moved when it was started from standing still");
+        }
+    }
+
+    #[test]
+    fn an_effect_keeps_what_it_remembers_when_the_scene_changes_around_it() {
+        let engine = long_strip_engine(60);
+        let meteor = |decay: f32| Scene::all(EffectSpec::new("meteor").float("speed", 0.25).float("decay", decay).float("width", 0.03));
+        engine.set_scene(meteor(0.3));
+        let mut t = 0.0;
+        for _ in 0..90 {
+            engine.tick(t, 0.016);
+            t += 0.016;
+        }
+        let before = all_colours(&engine);
+        assert!(before.iter().filter(|c| c.r + c.g + c.b > 0.2).count() > 4, "there is a trail to keep");
+        // the canvas is touched, a setting changes, a device comes and goes: all of them rebuild the scene
+        engine.edit_canvas(|c| c.objects[0].transform.x += 0.0);
+        engine.set_scene(meteor(0.35));
+        engine.set_offline(["somewhere:else".to_string()].into());
+        engine.tick(t, 0.0001);
+        let after = all_colours(&engine);
+        // (the head itself has moved on a little between the two frames: a wiped trail would differ by half or more)
+        assert!(near(&before, &after, 0.2), "the trail was wiped by the rebuild");
+    }
+
+    #[test]
+    fn the_meteors_head_leaves_no_gaps_however_far_apart_the_frames_are() {
+        let lit = |dt: f32| {
+            let engine = long_strip_engine(100);
+            engine.set_scene(Scene::all(EffectSpec::new("meteor").float("speed", 1.0).float("width", 0.02).float("decay", 12.0)));
+            // one frame, a long one: the head moved a tenth of the way round since the last
+            let mut t = 5.0;
+            engine.tick(t - dt, dt);
+            t += 0.0;
+            engine.tick(t, dt);
+            all_colours(&engine).iter().filter(|c| c.r + c.g + c.b > 0.3).count()
+        };
+        assert!(lit(0.1) >= 10, "a tenth of the strip was covered by the head in that frame: {}", lit(0.1));
+        assert!(lit(0.1) > lit(0.016), "a slow frame lights the stretch the head crossed, not one spot");
+        let flash = lit(30.0);
+        assert!(flash <= 40, "a long stall must not light the whole strip: {flash}");
     }
 }

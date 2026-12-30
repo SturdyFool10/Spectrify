@@ -768,6 +768,16 @@ impl Gui {
         if let Some(live) = &mut self.live {
             live.sync(&self.ws.editor.canvas, &self.ws.layers);
             self.colours = live.colours();
+            // a device found by an id it used to have: the layout takes the one it has now, which is the one that will be found again
+            let renames = live.take_renames();
+            if !renames.is_empty() {
+                for (old, new) in &renames {
+                    self.ws.editor.canvas.rename_fixture(old, new);
+                    self.ws.layers.rename_fixture(old, new);
+                }
+                self.save();
+                self.status = format!("{} device{} found under a new id: the layout now uses it.", renames.len(), if renames.len() == 1 { "" } else { "s" });
+            }
             // the lights move on their own: keep drawing them
             ui.engine().request_redraw();
         } else if self.slave.is_some() {

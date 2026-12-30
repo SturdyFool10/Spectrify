@@ -200,6 +200,8 @@ fn local_info(cfg: &RemoteConfig, slave_id: &str, slave_name: &str, d: &WireDevi
     let mut info = DeviceInfo::new(format!("remote:{slave_id}:{}", d.id), format!("{} ({})", d.name, cfg.name.as_deref().unwrap_or(slave_name)), "remote", channels);
     info.model = d.model.clone().or_else(|| Some(d.backend.clone()));
     info.address = Some(format!("{}:{}", cfg.host, cfg.port));
+    // a layout that has the light under an id it had on its own computer finds it by that one
+    info.aliases = d.aliases.iter().map(|a| format!("remote:{slave_id}:{a}")).collect();
     info
 }
 

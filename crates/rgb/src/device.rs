@@ -60,11 +60,20 @@ pub struct DeviceInfo {
     pub model: Option<String>,
     pub address: Option<String>,
     pub channels: Vec<ChannelDesc>,
+    /// Other ids this device has had (a backend that used to number its devices by where they happened to be listed, say). A saved layout that
+    /// still uses one finds the device by it and moves to `id`, which does not change.
+    pub aliases: Vec<String>,
 }
 
 impl DeviceInfo {
     pub fn new(id: impl Into<String>, name: impl Into<String>, backend: &'static str, channels: Vec<ChannelDesc>) -> Self {
-        DeviceInfo { id: id.into(), name: name.into(), backend, model: None, address: None, channels }
+        DeviceInfo { id: id.into(), name: name.into(), backend, model: None, address: None, channels, aliases: Vec::new() }
+    }
+
+    /// Adds ids this device used to have (see [`aliases`](Self::aliases)).
+    pub fn with_aliases(mut self, aliases: impl IntoIterator<Item = String>) -> Self {
+        self.aliases.extend(aliases.into_iter().filter(|a| *a != self.id));
+        self
     }
 
     /// Union of every channel's optional features.

@@ -10,8 +10,14 @@
 float4 effect(Sample s, inout float4 state)
 {
     float head = frac(time() * p_speed());
-    // shortest distance to the head, wrapping round the canvas
-    float d = abs(frac(along(s, p_angle()) - head + 0.5) - 0.5);
+    // The head is drawn as the stretch it covered since the last frame, not as the one spot it is at: where frames are far apart (a slow
+    // moment, a fast meteor) it would otherwise hop from place to place and leave a trail of gaps.
+    float moved = clamp(p_speed() * deltaTime(), -0.25, 0.25);
+    float start = head - max(moved, 0.0);
+    float reach = abs(moved);
+    // how far ahead of the start of that stretch this LED is, round the canvas
+    float ahead = frac(along(s, p_angle()) - start);
+    float d = ahead <= reach ? 0.0 : min(ahead - reach, 1.0 - ahead);
     float lit = saturate(1.0 - d / p_width());
     state.x = max(state.x * exp(-p_decay() * deltaTime()), lit);
     return float4(lerp(p_background(), p_color(), state.x), 1.0);

@@ -146,6 +146,20 @@ impl Daemon {
         &self.status
     }
 
+    /// Writes the layout (what the editor saved, with this daemon's canvas and layers in it) back, after a device was renamed in it.
+    fn write_layout(&mut self) {
+        let saved = Workspace::load(&self.workspace_path).and_then(|mut w| {
+            w.editor.canvas = self.canvas.clone();
+            w.layers = self.layers.clone();
+            w.save(&self.workspace_path)
+        });
+        match saved {
+            // what was just written is not a change to read again
+            Ok(()) => self.files.1 = stamp(&self.workspace_path),
+            Err(e) => warn!("could not save the new device ids in {}: {e}", self.workspace_path.display()),
+        }
+    }
+
     fn load_layout(&mut self) {
         match Workspace::load(&self.workspace_path) {
             Ok(w) => {
@@ -332,8 +346,16 @@ impl Daemon {
         } else {
             Mode::Listening
         };
+        let mut renamed = false;
         if let Some(live) = &mut self.live {
             live.sync(&self.canvas, &self.layers);
+            // a device found by an id it used to have: the layout takes the one it has now, which is the one that will be found again
+            for (old, new) in live.take_renames() {
+                info!("daemon: {old} is now {new}");
+                self.canvas.rename_fixture(&old, &new);
+                self.layers.rename_fixture(&old, &new);
+                renamed = true;
+            }
             for e in live.take_errors() {
                 warn!("daemon: a shader could not be loaded: {e}");
             }
@@ -346,6 +368,9 @@ impl Daemon {
                     }
                 }
             }
+        }
+        if renamed {
+            self.write_layout();
         }
         self.status = match (self.mode, listening) {
             (Mode::Alone, true) => format!("running the layers here; listening on port {}", self.settings.remote_control.port),

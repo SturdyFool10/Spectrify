@@ -10,7 +10,7 @@ pub const REQUEST_CONTROLLER_COUNT: u32 = 0;
 pub const REQUEST_CONTROLLER_DATA: u32 = 1;
 pub const REQUEST_PROTOCOL_VERSION: u32 = 40;
 pub const SET_CLIENT_NAME: u32 = 50;
-pub const UPDATE_ZONE_LEDS: u32 = 1051;
+pub const UPDATE_LEDS: u32 = 1050;
 pub const SET_CUSTOM_MODE: u32 = 1100;
 
 pub fn header(device: u32, id: u32, size: u32) -> Vec<u8> {
@@ -37,12 +37,12 @@ pub fn cstring(s: &str) -> Vec<u8> {
     v
 }
 
-/// `UPDATEZONELEDS`: `u32 total size, u32 zone, u16 count, count * (r g b 0)`.
-pub fn update_zone_leds(zone: u32, colors: &[[u8; 3]]) -> Vec<u8> {
-    let size = 4 + 4 + 2 + 4 * colors.len() as u32;
+/// `UPDATELEDS`: `u32 total size, u16 count, count * (r g b 0)`: every LED of the controller in one packet (one write to the device, whatever
+/// number of zones it has).
+pub fn update_leds(colors: &[[u8; 3]]) -> Vec<u8> {
+    let size = 4 + 2 + 4 * colors.len() as u32;
     let mut p = Vec::with_capacity(size as usize);
     p.extend_from_slice(&size.to_le_bytes());
-    p.extend_from_slice(&zone.to_le_bytes());
     p.extend_from_slice(&(colors.len() as u16).to_le_bytes());
     for c in colors {
         p.extend_from_slice(&[c[0], c[1], c[2], 0]);
@@ -78,6 +78,43 @@ impl MatrixMap {
     }
 }
 
+/// A location from OpenRGB without the device numbers that change from one boot to the next: `PCI: /dev/i2c-5, address 0x67` is
+/// `PCI: /dev/i2c-, address 0x67` (the bus number depends on what was found first; the address on it does not).
+pub fn stable_location(location: &str) -> String {
+    const NUMBERED: [&str; 6] = ["/dev/hidraw", "/dev/i2c-", "/dev/ttyUSB", "/dev/ttyACM", "/dev/usb/hiddev", "/dev/hiddev"];
+    let mut out = String::with_capacity(location.len());
+    let mut rest = location;
+    while !rest.is_empty() {
+        match NUMBERED.iter().find(|p| rest.starts_with(**p)) {
+            Some(prefix) => {
+                out.push_str(prefix);
+                rest = rest[prefix.len()..].trim_start_matches(|c: char| c.is_ascii_digit());
+            }
+            None => {
+                let c = rest.chars().next().unwrap();
+                out.push(c);
+                rest = &rest[c.len_utf8()..];
+            }
+        }
+    }
+    out
+}
+
+/// The ids of `controllers`, in their order: the same controller gets the same id whatever its place in the list, and two that look alike (same
+/// name, no serial, same kind of place) are told apart by the order they come in.
+pub fn stable_ids(host: &str, port: u16, controllers: &[Controller]) -> Vec<String> {
+    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    controllers
+        .iter()
+        .map(|c| {
+            let base = format!("openrgb:{host}:{port}:{}:{}", c.name.trim(), c.stable_part());
+            let n = seen.entry(base.clone()).or_insert(0);
+            *n += 1;
+            if *n == 1 { base } else { format!("{base}#{n}") }
+        })
+        .collect()
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Zone {
     pub name: String,
@@ -100,6 +137,12 @@ pub struct Controller {
 impl Controller {
     pub fn serial_or_location(&self) -> &str {
         if self.serial.is_empty() { &self.location } else { &self.serial }
+    }
+
+    /// What tells this controller from the others and stays the same: its serial number, or else where it is plugged in with the numbers the
+    /// system hands out in the order it finds things (`/dev/hidraw3`, `/dev/i2c-5`) taken out.
+    pub fn stable_part(&self) -> String {
+        if self.serial.trim().is_empty() { stable_location(&self.location) } else { self.serial.trim().to_string() }
     }
 
     pub fn parse(data: &[u8], version: u32) -> std::result::Result<Controller, String> {
@@ -184,5 +227,45 @@ impl Reader<'_> {
         let n = self.u16()? as usize;
         let b = self.take(n)?;
         Ok(String::from_utf8_lossy(b.strip_suffix(&[0]).unwrap_or(b)).into_owned())
+    }
+}
+
+#[cfg(test)]
+mod id_tests {
+    use super::*;
+
+    fn controller(name: &str, serial: &str, location: &str) -> Controller {
+        Controller { name: name.into(), vendor: String::new(), description: String::new(), serial: serial.into(), location: location.into(), zones: Vec::new(), led_count: 0 }
+    }
+
+    #[test]
+    fn the_numbers_the_system_hands_out_are_not_part_of_where_a_device_is() {
+        assert_eq!(stable_location("PCI: /dev/i2c-5, address 0x67"), stable_location("PCI: /dev/i2c-11, address 0x67"));
+        assert_eq!(stable_location("HID: /dev/hidraw3"), stable_location("HID: /dev/hidraw12"));
+        assert_ne!(stable_location("PCI: /dev/i2c-5, address 0x67"), stable_location("PCI: /dev/i2c-5, address 0x68"), "the address on the bus still tells them apart");
+        assert_eq!(stable_location("HID: \\\\?\\HID#VID_1532&PID_0091#7&2"), "HID: \\\\?\\HID#VID_1532&PID_0091#7&2", "nothing to take out");
+    }
+
+    #[test]
+    fn a_controller_has_the_same_id_wherever_it_is_in_the_list_and_whatever_its_device_number() {
+        let naga = controller("Razer Naga Pro (Wired)", "PM2105H12345678", "HID: /dev/hidraw3");
+        let gpu = controller("ASUS Radeon RX 9070", "", "PCI: /dev/i2c-5, address 0x67");
+        let one = stable_ids("127.0.0.1", 6742, &[naga.clone(), gpu.clone()]);
+        // another boot: the order is other, and the numbers
+        let mut gpu2 = gpu.clone();
+        gpu2.location = "PCI: /dev/i2c-9, address 0x67".into();
+        let mut naga2 = naga.clone();
+        naga2.location = "HID: /dev/hidraw7".into();
+        let two = stable_ids("127.0.0.1", 6742, &[gpu2, controller("Something New", "X", ""), naga2]);
+        assert_eq!(one[0], two[2]);
+        assert_eq!(one[1], two[0]);
+    }
+
+    #[test]
+    fn two_alike_controllers_are_told_apart_by_their_order() {
+        let a = controller("Razer Viper", "", "HID: /dev/hidraw2");
+        let ids = stable_ids("h", 1, &[a.clone(), a]);
+        assert_ne!(ids[0], ids[1]);
+        assert!(ids[1].ends_with("#2"));
     }
 }

@@ -72,7 +72,8 @@ impl SerialDevice {
         };
         let max_fps = (cfg.baud as f32 / 10.0 / frame_bytes as f32).clamp(1.0, 60.0);
         let caps = Capabilities { max_fps, order: cfg.order, ..Default::default() };
-        let mut info = DeviceInfo::new(format!("serial:{}", cfg.path), cfg.name.clone(), "serial", vec![ChannelDesc::new("leds", Shape::strip(cfg.leds)).caps(caps)]);
+        // `/dev/ttyUSB0` is whichever the system found first this time: the same board is called by what it is where the system says so
+        let mut info = DeviceInfo::new(format!("serial:{}", stable_port(&cfg.path)), cfg.name.clone(), "serial", vec![ChannelDesc::new("leds", Shape::strip(cfg.leds)).caps(caps)]).with_aliases([format!("serial:{}", cfg.path)]);
         info.address = Some(format!("{} @ {} baud", cfg.path, cfg.baud));
         SerialDevice { info, cfg, port: None }
     }
@@ -144,4 +145,22 @@ impl Backend for SerialBackend {
     async fn discover(&self, _timeout: Duration) -> Result<Vec<Box<dyn Device>>> {
         Ok(self.devices.iter().cloned().map(|c| Box::new(SerialDevice::new(c)) as Box<dyn Device>).collect())
     }
+}
+
+/// A name for a serial port that is the same after a reboot or another plug: on Linux the link under `/dev/serial/by-id` that points at it
+/// (it names the maker, the product and the serial number of the adapter), else the path as given.
+pub fn stable_port(path: &str) -> String {
+    #[cfg(target_os = "linux")]
+    if let (Ok(real), Ok(links)) = (std::fs::canonicalize(path), std::fs::read_dir("/dev/serial/by-id")) {
+        let mut names: Vec<String> = links
+            .flatten()
+            .filter(|l| std::fs::canonicalize(l.path()).is_ok_and(|p| p == real))
+            .map(|l| l.path().display().to_string())
+            .collect();
+        names.sort();
+        if let Some(first) = names.into_iter().next() {
+            return first;
+        }
+    }
+    path.to_string()
 }

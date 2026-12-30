@@ -242,6 +242,25 @@ impl Canvas {
         Self::default()
     }
 
+    /// Calls the device `old` by `new` everywhere it is used: the objects placed for it and the LEDs of groups that were picked from it.
+    /// True if anything used it.
+    pub fn rename_fixture(&mut self, old: &str, new: &str) -> bool {
+        let mut any = false;
+        for o in &mut self.objects {
+            if o.fixture == old {
+                o.fixture = new.to_string();
+                any = true;
+            }
+            for g in o.zones.iter_mut().filter_map(|z| z.group.as_mut()) {
+                for m in g.members.iter_mut().filter(|m| m.fixture == old) {
+                    m.fixture = new.to_string();
+                    any = true;
+                }
+            }
+        }
+        any
+    }
+
     pub fn place(&mut self, object: Object) -> usize {
         self.objects.push(object);
         self.objects.len() - 1

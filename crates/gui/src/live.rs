@@ -54,6 +54,9 @@ pub struct Live {
     missing: Arc<Mutex<HashSet<String>>>,
     retry_at: std::time::Instant,
     offline: HashSet<String>,
+    /// Devices that were found under another of their ids than the one the layout has: `(the layout's, the device's own)`. The layout is to take the
+    /// device's own from now on (see [`Live::take_renames`]).
+    renames: Arc<Mutex<Vec<(String, String)>>>,
 }
 
 /// The devices on the canvas that belong to another computer and are not there: not connected, or connected and not answering. (Groups of LEDs
@@ -161,7 +164,7 @@ impl Live {
                 });
             }
         }
-        Ok(Live { engine, runtime_name, frames: Some(frames), runtime: Some(runtime), commands, errors, status, stale: Arc::default(), synced: None, connected: Arc::default(), connecting: HashSet::new(), scan_timeout, devices, lead: Duration::from_millis(settings.lead_ms as u64), applied: Arc::default(), resize_seen: None, statuses: Arc::default(), missing: Arc::default(), retry_at: std::time::Instant::now() + Duration::from_secs(4), offline: HashSet::new() })
+        Ok(Live { engine, runtime_name, frames: Some(frames), runtime: Some(runtime), commands, errors, status, stale: Arc::default(), synced: None, connected: Arc::default(), connecting: HashSet::new(), scan_timeout, devices, lead: Duration::from_millis(settings.lead_ms as u64), applied: Arc::default(), resize_seen: None, statuses: Arc::default(), missing: Arc::default(), retry_at: std::time::Instant::now() + Duration::from_secs(4), offline: HashSet::new(), renames: Arc::default() })
     }
 
     /// How the frame clock is doing: frames per second achieved and how long a frame takes. Never waits.
@@ -260,7 +263,7 @@ impl Live {
     fn connect(&mut self, wanted: Vec<String>, sizes: std::collections::HashMap<String, Vec<(usize, usize)>>) {
         self.connecting.extend(wanted.iter().cloned());
         *self.status.lock().unwrap() = format!("Connecting to {} device{}...", wanted.len(), if wanted.len() == 1 { "" } else { "s" });
-        let (engine, status, stale, connected, devices, timeout, lead, applied, statuses, missing) = (self.engine.clone(), self.status.clone(), self.stale.clone(), self.connected.clone(), self.devices.clone(), self.scan_timeout, self.lead, self.applied.clone(), self.statuses.clone(), self.missing.clone());
+        let (engine, status, stale, connected, devices, timeout, lead, applied, statuses, missing, renames) = (self.engine.clone(), self.status.clone(), self.stale.clone(), self.connected.clone(), self.devices.clone(), self.scan_timeout, self.lead, self.applied.clone(), self.statuses.clone(), self.missing.clone(), self.renames.clone());
         let Some(runtime) = &self.runtime else { return };
         runtime.spawn(async move {
             let mut devices = crate::add_device::with_saved(devices);
@@ -275,10 +278,25 @@ impl Live {
             let mut seen = HashSet::new();
             found.retain(|d| seen.insert(d.info().id.clone()));
             let mut got = 0;
-            for mut device in found.into_iter().filter(|d| wanted.iter().any(|w| *w == d.info().id)) {
+            // a device the layout knows by an id it used to have: found by it, and the layout told what to call it from now on
+            let known_as = |d: &Box<dyn rgb::Device>| -> Option<String> {
+                let info = d.info();
+                if wanted.iter().any(|w| *w == info.id) {
+                    return None;
+                }
+                info.aliases.iter().find(|a| wanted.contains(a)).cloned()
+            };
+            let mut renamed: Vec<String> = Vec::new();
+            for mut device in found.into_iter().filter(|d| wanted.iter().any(|w| *w == d.info().id) || known_as(d).is_some()) {
                 // the strips whose length the controller cannot tell are told theirs before anything is shown on them
                 let id = device.info().id.clone();
-                let told = sizes.get(&id).cloned().unwrap_or_default();
+                let was = known_as(&device);
+                if let Some(old) = &was {
+                    tracing::info!(device = %id, was = %old, "found by an id it used to have: the layout will use the new one from now on");
+                    renames.lock().unwrap().push((old.clone(), id.clone()));
+                    renamed.push(old.clone());
+                }
+                let told = sizes.get(&id).or_else(|| was.as_ref().and_then(|o| sizes.get(o))).cloned().unwrap_or_default();
                 for (channel, leds) in &told {
                     if let Err(e) = device.resize(*channel, *leds).await {
                         tracing::warn!(device = %id, channel, leds, "could not set the length of the strip: {e}");
@@ -291,7 +309,7 @@ impl Live {
                 engine.add_fixture(f, 1.0);
                 got += 1;
             }
-            let missing_now: Vec<&String> = wanted.iter().filter(|w| !connected.lock().unwrap().contains(*w)).collect();
+            let missing_now: Vec<&String> = wanted.iter().filter(|w| !connected.lock().unwrap().contains(*w) && !renamed.contains(*w)).collect();
             missing.lock().unwrap().extend(missing_now.iter().map(|s| (*s).clone()));
             let missing = missing_now;
             *status.lock().unwrap() = if missing.is_empty() {
@@ -306,6 +324,13 @@ impl Live {
     /// What every LED showed in the last frame, by `(device id, zone name)`.
     pub fn colours(&self) -> Colours {
         self.engine.colours()
+    }
+
+    /// Devices found under another id than the layout has, as `(the layout's id, the device's own)`, since the last call. The caller is to
+    /// call the device by its own id in the layout from now on ([`canvas::Canvas::rename_fixture`], [`crate::layers::Layers::rename_fixture`]):
+    /// the old id is one that will not be found next time.
+    pub fn take_renames(&self) -> Vec<(String, String)> {
+        std::mem::take(&mut *self.renames.lock().unwrap())
     }
 
     pub fn connected_count(&self) -> usize {
@@ -450,6 +475,47 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         }
         panic!("{what}");
+    }
+
+    #[test]
+    fn a_light_found_by_an_id_it_used_to_have_is_renamed_in_the_layout_and_in_the_layers() {
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        // the computer that lends it now calls it "strip-v2", and remembers it was "strip"
+        let shown = Arc::new(Mutex::new(0));
+        let info = rgb::DeviceInfo::new("strip-v2", "Strip", "fake", vec![rgb::ChannelDesc::new("main", rgb::Shape::strip(5))]).with_aliases(["strip".to_string()]);
+        let mut cfg = backends::remote::SlaveConfig::new("pc");
+        cfg.bind = ([127, 0, 0, 1], 0).into();
+        cfg.advertise = false;
+        let slave = rt.block_on(backends::remote::Slave::start(vec![Box::new(Lamp { info, shown: shown.clone() })], cfg)).unwrap();
+        let port = slave.local_addr().port();
+        let mut live = Live::start(&crate::settings::LiveSettings { runtime: config::RuntimeChoice::Cpu, ..Default::default() }, &Default::default(), controlling(port), Duration::from_millis(300), &[], None).unwrap();
+        // a layout saved before: the light is "remote:pc:strip", and one layer covers just it
+        let (mut layers, mut canvas) = (Layers::default(), remote_canvas());
+        let mut layer = EditorLayer::new("base", EffectSpec::new("solid").color("color", Color::new(1.0, 0.0, 0.0)));
+        layer.targets = vec![crate::layers::ZoneKey::new("remote:pc:strip", "main")];
+        layers.add(layer);
+        let mut renames = Vec::new();
+        wait("it is found by the old id", || {
+            live.sync(&canvas, &layers);
+            renames.extend(live.take_renames());
+            !renames.is_empty()
+        });
+        assert_eq!(renames, vec![("remote:pc:strip".to_string(), "remote:pc:strip-v2".to_string())]);
+        // what the editor does with it
+        for (old, new) in &renames {
+            assert!(canvas.rename_fixture(old, new));
+            layers.rename_fixture(old, new);
+        }
+        assert_eq!(canvas.objects[0].fixture, "remote:pc:strip-v2");
+        assert_eq!(layers.list[0].targets[0].fixture, "remote:pc:strip-v2");
+        // and the light is driven, under the new id, with nothing missing
+        let key = ("remote:pc:strip-v2".to_string(), "main".to_string());
+        wait("the renamed light shows red", || {
+            live.sync(&canvas, &layers);
+            live.colours().get(&key).is_some_and(|l| l.first().is_some_and(|c| c.r > 0.5)) && *shown.lock().unwrap() > 0
+        });
+        assert!(live.take_renames().is_empty(), "it is only said once");
+        drop(slave);
     }
 
     #[test]

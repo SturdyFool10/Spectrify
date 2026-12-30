@@ -81,6 +81,13 @@ impl Layers {
         }
     }
 
+    /// Calls the device `old` by `new` in the zones the layers cover.
+    pub fn rename_fixture(&mut self, old: &str, new: &str) {
+        for k in self.list.iter_mut().flat_map(|l| l.targets.iter_mut()).filter(|k| k.fixture == old) {
+            k.fixture = new.to_string();
+        }
+    }
+
     /// Makes the layer cover exactly `keys` (none: everywhere).
     pub fn set_targets(&mut self, index: usize, keys: impl IntoIterator<Item = ZoneKey>) {
         if let Some(l) = self.list.get_mut(index) {

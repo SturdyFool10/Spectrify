@@ -82,6 +82,9 @@ pub struct WireDevice {
     pub model: Option<String>,
     pub address: Option<String>,
     pub channels: Vec<WireChannel>,
+    /// Ids the device used to have (a computer that is older than this field says none).
+    #[serde(default)]
+    pub aliases: Vec<String>,
 }
 
 impl From<&DeviceInfo> for WireDevice {
@@ -93,6 +96,7 @@ impl From<&DeviceInfo> for WireDevice {
             model: i.model.clone(),
             address: i.address.clone(),
             channels: i.channels.iter().map(|c| WireChannel { name: c.name.clone(), shape: c.shape.clone(), wiring: c.wiring, caps: c.caps.clone(), resizable: c.resizable }).collect(),
+            aliases: i.aliases.clone(),
         }
     }
 }

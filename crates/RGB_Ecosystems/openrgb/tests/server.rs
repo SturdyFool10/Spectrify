@@ -16,9 +16,13 @@ fn s(out: &mut Vec<u8>, text: &str) {
 
 /// Controller data as an OpenRGB 0.9 server writes it for protocol 3.
 fn controller() -> Vec<u8> {
+    controller_named("Test Keyboard", "SN123", "HID: /dev/hidraw9")
+}
+
+fn controller_named(name: &str, serial: &str, location: &str) -> Vec<u8> {
     let mut b = vec![0u8; 4]; // size, patched below
     b.extend_from_slice(&6i32.to_le_bytes()); // type: keyboard
-    for t in ["Test Keyboard", "Acme", "A fake keyboard", "1.0", "SN123", "HID: /dev/hidraw9"] {
+    for t in [name, "Acme", "A fake keyboard", "1.0", serial, location] {
         s(&mut b, t);
     }
     b.extend_from_slice(&1u16.to_le_bytes()); // one mode
@@ -62,16 +66,24 @@ struct ZoneUpdate {
     colors: Vec<[u8; 3]>,
 }
 
+type List = Arc<Mutex<Vec<Vec<u8>>>>;
+
 async fn serve() -> (u16, Arc<Mutex<Vec<ZoneUpdate>>>, Arc<Mutex<Vec<String>>>) {
+    let (port, updates, log, _) = serve_list(Arc::new(Mutex::new(vec![controller()]))).await;
+    (port, updates, log)
+}
+
+/// A server whose list of controllers can be changed while it runs, as OpenRGB's does when something wakes up or is plugged in.
+async fn serve_list(list: List) -> (u16, Arc<Mutex<Vec<ZoneUpdate>>>, Arc<Mutex<Vec<String>>>, List) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let updates: Arc<Mutex<Vec<ZoneUpdate>>> = Arc::default();
     let log: Arc<Mutex<Vec<String>>> = Arc::default();
-    let (u2, l2) = (updates.clone(), log.clone());
+    let (u2, l2, list2) = (updates.clone(), log.clone(), list.clone());
     tokio::spawn(async move {
         loop {
             let Ok((mut sock, _)) = listener.accept().await else { return };
-            let (updates, log) = (u2.clone(), l2.clone());
+            let (updates, log, list) = (u2.clone(), l2.clone(), list2.clone());
             tokio::spawn(async move {
                 loop {
                     let mut h = [0u8; 16];
@@ -94,7 +106,10 @@ async fn serve() -> (u16, Arc<Mutex<Vec<ZoneUpdate>>>, Arc<Mutex<Vec<String>>>) 
                     match id {
                         50 => log.lock().unwrap().push(format!("client name: {}", String::from_utf8_lossy(&body).trim_end_matches('\0'))),
                         40 => sock.write_all(&reply(5u32.to_le_bytes().to_vec())).await.unwrap(), // newer than us: we must cope
-                        0 => sock.write_all(&reply(1u32.to_le_bytes().to_vec())).await.unwrap(),
+                        0 => {
+                            let count = list.lock().unwrap().len() as u32;
+                            sock.write_all(&reply(count.to_le_bytes().to_vec())).await.unwrap();
+                        }
                         1 => {
                             assert_eq!(body, 3u32.to_le_bytes(), "the client asks for protocol 3 data");
                             // a notification in between must not confuse the client
@@ -105,9 +120,19 @@ async fn serve() -> (u16, Arc<Mutex<Vec<ZoneUpdate>>>, Arc<Mutex<Vec<String>>>) 
                             })
                             .await
                             .unwrap();
-                            sock.write_all(&reply(controller())).await.unwrap();
+                            let data = list.lock().unwrap()[device as usize].clone();
+                            sock.write_all(&reply(data)).await.unwrap();
                         }
                         1100 => log.lock().unwrap().push(format!("custom mode on device {device}")),
+                        1050 => {
+                            assert_eq!(u32::from_le_bytes(body[..4].try_into().unwrap()) as usize, body.len(), "the data size covers the whole payload");
+                            let n = u16::from_le_bytes(body[4..6].try_into().unwrap()) as usize;
+                            let colors: Vec<[u8; 3]> = body[6..].chunks_exact(4).take(n).map(|c| [c[0], c[1], c[2]]).collect();
+                            assert_eq!(colors.len(), 9, "every LED of the controller (5 + 4) in one packet");
+                            let mut u = updates.lock().unwrap();
+                            u.push(ZoneUpdate { device, zone: 0, colors: colors[..5].to_vec() });
+                            u.push(ZoneUpdate { device, zone: 1, colors: colors[5..].to_vec() });
+                        }
                         1051 => {
                             let zone = u32::from_le_bytes(body[4..8].try_into().unwrap());
                             let n = u16::from_le_bytes(body[8..10].try_into().unwrap()) as usize;
@@ -121,7 +146,7 @@ async fn serve() -> (u16, Arc<Mutex<Vec<ZoneUpdate>>>, Arc<Mutex<Vec<String>>>) 
             });
         }
     });
-    (port, updates, log)
+    (port, updates, log, list)
 }
 
 #[tokio::test]
@@ -162,4 +187,43 @@ async fn discovers_controllers_and_drives_each_zone_in_the_devices_led_order() {
 async fn an_absent_server_is_a_quiet_empty_result() {
     let backend = OpenRgbBackend { servers: vec![OpenRgbConfig { port: 1, ..Default::default() }] };
     assert!(backend.discover(Duration::from_millis(500)).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_controllers_id_does_not_depend_on_its_place_in_the_list_and_colours_follow_it_when_the_list_changes() {
+    let keyboard = || controller_named("Test Keyboard", "SN-KB", "HID: /dev/hidraw3");
+    let mouse = || controller_named("Test Mouse", "SN-MOUSE", "HID: /dev/hidraw4");
+    let list: List = Arc::new(Mutex::new(vec![keyboard(), mouse()]));
+    let (port, updates, _log, list) = serve_list(list).await;
+    let backend = OpenRgbBackend { servers: vec![OpenRgbConfig { port, relocate_secs: 0.2, ..Default::default() }] };
+    let mut devices = backend.discover(Duration::from_secs(2)).await.unwrap();
+    let ids: Vec<String> = devices.iter().map(|d| d.info().id.clone()).collect();
+    assert_eq!(ids.len(), 2);
+    assert!(ids.iter().all(|i| !i.ends_with(":0") && !i.ends_with(":1")), "no list position in an id: {ids:?}");
+    // layouts saved when the id held the position still find it
+    assert!(devices[0].info().aliases.iter().any(|a| a.ends_with(":SN-KB:0")), "{:?}", devices[0].info().aliases);
+    let keyboard_id = ids[0].clone();
+
+    // the list is not what it was: the mouse woke up first
+    *list.lock().unwrap() = vec![mouse(), keyboard()];
+    let mut again = backend.discover(Duration::from_secs(2)).await.unwrap();
+    assert_eq!(again.iter().map(|d| d.info().id.clone()).collect::<Vec<_>>(), vec![ids[1].clone(), ids[0].clone()], "the same ids, in the new order");
+
+    // a device found before the list changed still sends to where the keyboard is now (number 1), not to number 0 which is the mouse
+    let mut kb = devices.remove(0);
+    kb.connect().await.unwrap();
+    assert_eq!(kb.info().id, keyboard_id);
+    let mut frame = Frame::strip(5);
+    frame.fill(Color::new(0.0, 1.0, 0.0));
+    let mut keys = Frame::matrix(2, 2);
+    keys.fill(Color::BLUE);
+    let encoder = |f: &Frame| rgb::Pixels::Rgb(f.pixels().iter().map(|c| [(c.r * 255.0) as u8, (c.g * 255.0) as u8, (c.b * 255.0) as u8]).collect());
+    let sub = rgb::Submission { frames: vec![rgb::ChannelFrame { channel: 0, pixels: encoder(&frame) }, rgb::ChannelFrame { channel: 1, pixels: encoder(&keys) }], at: None };
+    updates.lock().unwrap().clear();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    kb.submit(&sub).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let got = updates.lock().unwrap();
+    assert!(!got.is_empty() && got.iter().all(|u| u.device == 1), "colours for the keyboard went to number {:?}", got.iter().map(|u| u.device).collect::<Vec<_>>());
+    drop(again.pop());
 }

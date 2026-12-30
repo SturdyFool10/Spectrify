@@ -23,11 +23,13 @@ pub struct OpenRgbConfig {
     pub host: String,
     pub port: u16,
     pub client_name: String,
+    /// How often (seconds) a device looks up where it is in OpenRGB's list again.
+    pub relocate_secs: f32,
 }
 
 impl Default for OpenRgbConfig {
     fn default() -> Self {
-        OpenRgbConfig { host: "127.0.0.1".into(), port: DEFAULT_PORT, client_name: "Spectrify".into() }
+        OpenRgbConfig { host: "127.0.0.1".into(), port: DEFAULT_PORT, client_name: "Spectrify".into(), relocate_secs: 10.0 }
     }
 }
 
@@ -94,13 +96,18 @@ impl Connection {
 pub struct OpenRgbDevice {
     cfg: OpenRgbConfig,
     conn: Arc<Mutex<Option<Connection>>>,
+    /// Where the controller is in OpenRGB's list now. The list is in the order OpenRGB found things, which changes (a wireless mouse that went to
+    /// sleep and woke, a device plugged in): it is looked up again by what the controller is, never trusted for long.
     index: u32,
     controller: Controller,
     info: DeviceInfo,
+    /// The last colours of each zone, so one update can carry every zone: a frame only has the zones that changed.
+    zones: Vec<Vec<[u8; 3]>>,
+    located: std::time::Instant,
 }
 
 impl OpenRgbDevice {
-    fn new(cfg: OpenRgbConfig, conn: Arc<Mutex<Option<Connection>>>, index: u32, controller: Controller) -> Self {
+    fn new(cfg: OpenRgbConfig, conn: Arc<Mutex<Option<Connection>>>, index: u32, id: String, controller: Controller) -> Self {
         let channels = controller
             .zones
             .iter()
@@ -113,11 +120,22 @@ impl OpenRgbDevice {
                 ChannelDesc::new(z.name.clone(), shape).caps(Capabilities { max_fps: 60.0, ..Default::default() })
             })
             .collect();
-        let mut info = DeviceInfo::new(format!("openrgb:{}:{}:{}:{}", cfg.host, cfg.port, controller.serial_or_location(), index), controller.name.clone(), "openrgb", channels);
+        // what this was called while its place in the list was part of its id: layouts saved then find it by this and move to the new one
+        let old = format!("openrgb:{}:{}:{}:{}", cfg.host, cfg.port, controller.serial_or_location(), index);
+        let mut info = DeviceInfo::new(id, controller.name.clone(), "openrgb", channels).with_aliases([old]);
         info.model = Some(controller.description.clone()).filter(|d| !d.is_empty());
         info.address = Some(format!("{}:{}", cfg.host, cfg.port));
-        OpenRgbDevice { cfg, conn, index, controller, info }
+        let zones = controller.zones.iter().map(|z| vec![[0u8; 3]; z.leds]).collect();
+        OpenRgbDevice { cfg, conn, index, controller, info, zones, located: std::time::Instant::now() }
     }
+}
+
+/// Finds the controller with id `id` in OpenRGB's list as it is now.
+async fn locate(conn: &mut Connection, cfg: &OpenRgbConfig, id: &str) -> Result<(u32, Controller)> {
+    let controllers = conn.controllers().await?;
+    let ids = protocol::stable_ids(&cfg.host, cfg.port, &controllers);
+    let at = ids.iter().position(|i| i == id).ok_or_else(|| Error::Disconnected(format!("{id} is not in OpenRGB's list (is it plugged in and awake?)")))?;
+    Ok((at as u32, controllers.into_iter().nth(at).expect("found by position")))
 }
 
 #[async_trait]
@@ -131,26 +149,60 @@ impl Device for OpenRgbDevice {
         if guard.is_none() {
             *guard = Some(Connection::open(&self.cfg).await?);
         }
-        // zone colours only show in the "direct"/custom mode
-        guard.as_mut().unwrap().send(self.index, protocol::SET_CUSTOM_MODE, &[]).await
+        // the list may be other than it was when this was found: find this again, then put it in the mode where colours show at once
+        let conn = guard.as_mut().unwrap();
+        let (index, controller) = locate(conn, &self.cfg, &self.info.id).await?;
+        self.index = index;
+        if controller.zones.iter().map(|z| z.leds).ne(self.controller.zones.iter().map(|z| z.leds)) {
+            return Err(Error::Protocol(format!("{} has other zones than it had: look for it again", self.info.name)));
+        }
+        self.located = std::time::Instant::now();
+        conn.send(self.index, protocol::SET_CUSTOM_MODE, &[]).await
     }
 
     async fn submit(&mut self, s: &Submission) -> Result<()> {
         let mut guard = self.conn.lock().await;
         let Some(conn) = guard.as_mut() else { return Err(Error::Disconnected("not connected".into())) };
+        // every few seconds: is it still where it was in the list? (it is the controller's number that colours are sent by)
+        if self.located.elapsed() >= Duration::from_secs_f32(self.cfg.relocate_secs.max(0.05)) {
+            match locate(conn, &self.cfg, &self.info.id).await {
+                Ok((index, _)) => {
+                    if index != self.index {
+                        tracing::info!(device = %self.info.name, from = self.index, to = index, "OpenRGB's list changed: this controller moved in it");
+                        self.index = index;
+                    }
+                    self.located = std::time::Instant::now();
+                }
+                Err(e @ Error::Disconnected(_)) | Err(e @ Error::Timeout(_)) => {
+                    // gone from the list, or the link is: colours would go to whatever is at that number now
+                    *guard = None;
+                    return Err(e);
+                }
+                Err(e) => return Err(e),
+            }
+        }
         for ChannelFrame { channel, pixels } in &s.frames {
             let Pixels::Rgb(px) = pixels else { return Err(Error::Protocol("OpenRGB takes RGB pixels".into())) };
-            let zone = &self.controller.zones[*channel];
+            let Some(zone) = self.controller.zones.get(*channel) else { continue };
             let ordered = match &zone.matrix {
                 // our matrix frames are logical row-major; the device wants LED order, which the zone's map gives
                 Some(m) if zone.kind == ZoneKind::Matrix => m.to_led_order(px, zone.leds),
                 _ => px.clone(),
             };
-            let payload = protocol::update_zone_leds(*channel as u32, &ordered);
-            if let Err(e) = conn.send(self.index, protocol::UPDATE_ZONE_LEDS, &payload).await {
-                *guard = None; // the shared link is dead: every device reconnects
-                return Err(e);
-            }
+            let mut ordered = ordered;
+            ordered.resize(zone.leds, [0, 0, 0]);
+            self.zones[*channel] = ordered;
+        }
+        // one packet with every LED of the controller: one write to the device however many zones it has, and the zones that did not change
+        // keep what they had (a controller that is only given one zone's colours may not look at the rest)
+        let mut all: Vec<[u8; 3]> = self.zones.iter().flatten().copied().collect();
+        // LEDs that belong to no zone are sent dark: the controller takes the whole list
+        if self.controller.led_count > all.len() {
+            all.resize(self.controller.led_count, [0, 0, 0]);
+        }
+        if let Err(e) = conn.send(self.index, protocol::UPDATE_LEDS, &protocol::update_leds(&all)).await {
+            *guard = None; // the shared link is dead: every device reconnects
+            return Err(e);
         }
         Ok(())
     }
@@ -189,8 +241,9 @@ impl Backend for OpenRgbBackend {
             match found {
                 Ok(Ok((conn, controllers))) => {
                     let shared = Arc::new(Mutex::new(Some(conn)));
-                    for (i, c) in controllers.into_iter().enumerate().filter(|(_, c)| !c.zones.is_empty()) {
-                        out.push(Box::new(OpenRgbDevice::new(cfg.clone(), shared.clone(), i as u32, c)));
+                    let ids = protocol::stable_ids(&cfg.host, cfg.port, &controllers);
+                    for ((i, c), id) in controllers.into_iter().enumerate().zip(ids).filter(|((_, c), _)| !c.zones.is_empty()) {
+                        out.push(Box::new(OpenRgbDevice::new(cfg.clone(), shared.clone(), i as u32, id, c)));
                     }
                 }
                 Ok(Err(e)) => tracing::warn!(host = %cfg.host, error = %e, "OpenRGB server not usable"),

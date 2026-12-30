@@ -126,7 +126,7 @@ impl MidiDevice {
             Shape::Strip { len } => *len,
             _ => 1,
         };
-        let mut info = DeviceInfo::new(format!("midi:{port_name}"), cfg.name.clone(), "midi", vec![ChannelDesc::new("pads", shape).caps(caps)]);
+        let mut info = DeviceInfo::new(format!("midi:{}", stable_port_name(port_name)), cfg.name.clone(), "midi", vec![ChannelDesc::new("pads", shape).caps(caps)]).with_aliases([format!("midi:{port_name}")]);
         info.model = Some(port_name.to_string());
         MidiDevice { info, model: cfg.model, open, out: None, shown: vec![None; leds] }
     }
@@ -308,5 +308,32 @@ mod tests {
         assert_eq!(sent[..3], [vec![0x91, 36, 127], vec![0x91, 37, 0], vec![0x91, 38, 20]]);
         assert_eq!(sent.len(), 6);
         assert_eq!(sent[3], vec![0x81, 36, 0], "note off for every LED");
+    }
+}
+
+/// A MIDI port's name without the numbers the system adds to it: ALSA ends a port's name with its client and port (`Launchpad Mini MIDI 1 24:0`),
+/// and those depend on what was plugged in before it.
+pub fn stable_port_name(name: &str) -> String {
+    let trimmed = name.trim_end();
+    if let Some((head, tail)) = trimmed.rsplit_once(' ') {
+        if let Some((client, port)) = tail.split_once(':') {
+            if !client.is_empty() && !port.is_empty() && client.bytes().all(|b| b.is_ascii_digit()) && port.bytes().all(|b| b.is_ascii_digit()) {
+                return head.trim_end().to_string();
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+#[cfg(test)]
+mod stable_name_tests {
+    use super::stable_port_name;
+
+    #[test]
+    fn the_numbers_alsa_adds_are_left_out_of_a_ports_name() {
+        assert_eq!(stable_port_name("Launchpad Mini MK3:Launchpad Mini MK3 LPMiniMK3 MIDI 24:1"), stable_port_name("Launchpad Mini MK3:Launchpad Mini MK3 LPMiniMK3 MIDI 28:1"));
+        assert_eq!(stable_port_name("Launchpad MIDI 1 24:0"), "Launchpad MIDI 1");
+        assert_eq!(stable_port_name("Some Port"), "Some Port");
+        assert_eq!(stable_port_name("Port 12"), "Port 12", "not a client:port pair");
     }
 }
