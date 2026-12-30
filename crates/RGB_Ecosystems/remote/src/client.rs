@@ -270,6 +270,8 @@ async fn devices_of(cfg: &RemoteConfig) -> Result<Vec<Box<dyn Device>>> {
         .devices
         .iter()
         .enumerate()
+        // (the numbers are the slave's: skipped ones leave gaps). A computer that still lends a NightDriver strip is not believed: this one reaches it.
+        .filter(|(_, d)| !crate::server::NOT_LENT.contains(&d.backend.as_str()))
         .map(|(index, d)| {
             Box::new(RemoteDevice { cfg: cfg.clone(), slave_id: welcome.id.clone(), remote_id: d.id.clone(), index, link: link.clone(), info: local_info(cfg, &welcome.id, &welcome.name, d) }) as Box<dyn Device>
         })

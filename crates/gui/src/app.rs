@@ -670,7 +670,15 @@ impl Gui {
         self.status = "Remote Control: starting...".into();
         self.tasks.spawn(async move {
             let found = registry::build(&devices).devices(scan_timeout).await;
-            let _ = tx.send(backends::remote::Slave::start(found, config).await.map_err(|e| e.to_string()));
+            let started = backends::remote::Slave::start(found, config).await;
+            // what was not there yet when this looked (a graphics card OpenRGB finds a minute after it starts, a bus that is not ready) is lent when it is
+            if let Ok(slave) = &started {
+                slave.keep_looking(Duration::from_secs(5), Duration::from_secs(60), move || {
+                    let devices = devices.clone();
+                    async move { registry::build(&devices).devices(scan_timeout).await }
+                });
+            }
+            let _ = tx.send(started.map_err(|e| e.to_string()));
         });
     }
 

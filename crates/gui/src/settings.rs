@@ -511,8 +511,8 @@ pub struct SoundSettings {
     /// output plays), `192.168.1.20=loopback` (the same on another computer), `192.168.1.20:49300=Blue Microphones`. Empty: no sound, and sound
     /// effects stay dark. Chosen in Settings > Sound.
     pub sources: Vec<String>,
-    /// The sample rate sound is requested at from other computers (it is mixed to mono and compressed 4 to 1 either way). More gives the top bands
-    /// something to hear.
+    /// Not used for sound effects any more: other computers listen to their own sound and send only what it is made of (the bands, level and beat),
+    /// at the rate their device gives. Kept so a saved file still loads, and for tools that ask another computer for the sound itself.
     pub rate: u32,
 }
 

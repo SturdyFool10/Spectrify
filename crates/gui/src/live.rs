@@ -157,9 +157,36 @@ impl Live {
             if !sources.is_empty() {
                 let (engine, rate) = (engine.clone(), sound.rate);
                 runtime.spawn(async move {
-                    let (_hub, mut frames) = backends::remote::AudioHub::start(sources, 16, rate);
-                    while let Some(f) = frames.recv().await {
-                        engine.push_audio(f);
+                    // Sound is listened to only while an effect that reacts to it could change a light: no sound device is opened, and no
+                    // other computer is asked to listen to its own, for lights that sound cannot touch.
+                    let mut listening: Option<(backends::remote::AudioHub, tokio::task::JoinHandle<()>)> = None;
+                    let mut unneeded_since: Option<std::time::Instant> = None;
+                    loop {
+                        if engine.needs_audio() {
+                            unneeded_since = None;
+                            if listening.is_none() {
+                                tracing::info!("sound effects are in use: listening");
+                                let (hub, mut frames) = backends::remote::AudioHub::start(sources.clone(), 16, rate);
+                                let engine = engine.clone();
+                                let feed = tokio::spawn(async move {
+                                    while let Some(f) = frames.recv().await {
+                                        engine.push_audio(f);
+                                    }
+                                });
+                                listening = Some((hub, feed));
+                            }
+                        } else if listening.is_some() {
+                            // not at the first moment: switching a layer off and on again should not hang up and call back
+                            let since = *unneeded_since.get_or_insert_with(std::time::Instant::now);
+                            if since.elapsed() >= Duration::from_secs(3) {
+                                tracing::info!("no sound effect is in use: not listening");
+                                if let Some((hub, feed)) = listening.take() {
+                                    drop(hub);
+                                    feed.abort();
+                                }
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_millis(500)).await;
                     }
                 });
             }
@@ -618,6 +645,59 @@ mod tests {
         live.sync(&canvas_with("virtual:strip:1"), &layers);
         let lit = eventually(&live, "the meter fills with the tone's loudness", |c| c.g > 0.3 || c.r > 0.3);
         assert!(lit.g + lit.r > 0.3);
+    }
+
+    #[test]
+    fn sound_is_only_listened_to_while_a_sound_effect_could_change_a_light() {
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let mut cfg = backends::remote::SlaveConfig::new("tone");
+        cfg.bind = ([127, 0, 0, 1], 0).into();
+        cfg.advertise = false;
+        let slave = rt.block_on(backends::remote::Slave::start(vec![], cfg)).unwrap();
+        let sound = crate::settings::SoundSettings { sources: vec![format!("127.0.0.1:{}={}", slave.local_addr().port(), backends::remote::server::TEST_TONE)], ..Default::default() };
+        let mut live = Live::start(&crate::settings::LiveSettings { runtime: config::RuntimeChoice::Cpu, ..Default::default() }, &sound, Devices::default(), Duration::from_millis(200), &[], None).unwrap();
+        let canvas = canvas_with("virtual:strip:1");
+        // layers that do not react to sound, and a sound layer that is switched off: the other computer is not asked to listen
+        let mut layers = Layers::default();
+        layers.add(EditorLayer::new("plain", EffectSpec::new("solid").color("color", Color::new(1.0, 0.0, 0.0))));
+        let mut meter = EditorLayer::new("meter", EffectSpec::new("vu_meter"));
+        meter.visible = false;
+        layers.add(meter);
+        live.sync(&canvas, &layers);
+        std::thread::sleep(Duration::from_millis(1800));
+        assert_eq!(slave.state().masters, 0, "nothing needs sound: nobody was asked for any");
+        // the sound layer is switched on: now it is asked for
+        layers.list[1].visible = true;
+        wait("the other computer is asked to listen", || {
+            live.sync(&canvas, &layers);
+            slave.state().masters > 0
+        });
+        // and off again: it stops being asked, after a few seconds
+        layers.list[1].visible = false;
+        wait("the other computer is let go", || {
+            live.sync(&canvas, &layers);
+            slave.state().masters == 0
+        });
+    }
+
+    #[test]
+    fn a_sound_layer_with_an_ease_that_has_heard_nothing_yet_is_given_the_sound_and_comes_in() {
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let mut cfg = backends::remote::SlaveConfig::new("tone");
+        cfg.bind = ([127, 0, 0, 1], 0).into();
+        cfg.advertise = false;
+        let slave = rt.block_on(backends::remote::Slave::start(vec![], cfg)).unwrap();
+        let sound = crate::settings::SoundSettings { sources: vec![format!("127.0.0.1:{}={}", slave.local_addr().port(), backends::remote::server::TEST_TONE)], ..Default::default() };
+        let mut live = Live::start(&crate::settings::LiveSettings { runtime: config::RuntimeChoice::Cpu, ..Default::default() }, &sound, Devices::default(), Duration::from_millis(200), &[], None).unwrap();
+        // on from the start, easing in over a second, a meter that starts at nothing because it has heard nothing
+        let mut layers = Layers::default();
+        let mut meter = EditorLayer::new("meter", EffectSpec::new("vu_meter"));
+        meter.ease_secs = 1.0;
+        layers.add(meter);
+        live.sync(&canvas_with("virtual:strip:1"), &layers);
+        let lit = eventually(&live, "the meter comes in with the tone", |c| c.g > 0.3 || c.r > 0.3);
+        assert!(lit.g + lit.r > 0.3);
+        assert!(slave.state().masters > 0, "the other computer was asked to listen");
     }
 
     #[test]

@@ -1,11 +1,10 @@
 //! The master side of sound: recordings from other computers (and this one) become the [`AudioFrame`]s sound effects react to.
 //!
-//! Each source is recorded where it is (a slave records its own microphone or what it is playing, compresses it and sends it), decoded and
-//! analysed here. Several sources at once are combined: the loudest of each band, the loudest level, and a beat if any of them has one.
+//! Each source is listened to where it is: a slave listens to its own microphone or what it is playing, works out the bands, level and beat of it,
+//! and sends only that; none of the sound itself crosses the network, and this computer records nothing of the slave's. Several sources at once are combined: the loudest of each band, the loudest level, and a beat if any of them has one.
 
 use crate::client::{handshake, RemoteConfig};
 use crate::proto::*;
-use audio::{Analyzer, AnalyzerConfig, Codec};
 use rgb::AudioFrame;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -94,7 +93,7 @@ fn combine(frames: &[Option<(Instant, AudioFrame)>]) -> Option<AudioFrame> {
 impl AudioHub {
     /// Starts every source on the current tokio runtime; the combined frames come out of the returned channel. A source that cannot be reached is
     /// tried again every few seconds, so a slave that starts later is picked up.
-    pub fn start(sources: Vec<AudioFrom>, bands: usize, rate: u32) -> (AudioHub, mpsc::UnboundedReceiver<AudioFrame>) {
+    pub fn start(sources: Vec<AudioFrom>, bands: usize, _rate: u32) -> (AudioHub, mpsc::UnboundedReceiver<AudioFrame>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let latest: Arc<Mutex<Vec<Option<(Instant, AudioFrame)>>>> = Arc::new(Mutex::new(vec![None; sources.len()]));
         let mut tasks = Vec::new();
@@ -106,7 +105,7 @@ impl AudioHub {
                 let feeder = tokio::spawn(async move {
                     match source {
                         AudioFrom::Local(name) => local(name, bands, frames_tx).await,
-                        AudioFrom::Remote(cfg, name) => remote(cfg, name, bands, rate, frames_tx).await,
+                        AudioFrom::Remote(cfg, name) => remote(cfg, name, bands, frames_tx).await,
                     }
                 });
                 while let Some(f) = frames_rx.recv().await {
@@ -146,10 +145,10 @@ async fn local(name: String, bands: usize, out: mpsc::UnboundedSender<AudioFrame
     }
 }
 
-async fn remote(cfg: RemoteConfig, source: String, bands: usize, rate: u32, out: mpsc::UnboundedSender<AudioFrame>) {
+async fn remote(cfg: RemoteConfig, source: String, bands: usize, out: mpsc::UnboundedSender<AudioFrame>) {
     let mut failing = false;
     loop {
-        match remote_once(&cfg, &source, bands, rate, &out).await {
+        match remote_once(&cfg, &source, bands, &out).await {
             Ok(()) => return,
             Err(e) => {
                 if !failing {
@@ -165,44 +164,51 @@ async fn remote(cfg: RemoteConfig, source: String, bands: usize, rate: u32, out:
     }
 }
 
+/// How often a connection that is only listening says something, so the slave knows this computer is still there (it drops a master that has
+/// been silent for twenty seconds).
+const KEEP_ALIVE: Duration = Duration::from_secs(1);
+
 /// One connection's worth: ends with `Ok` when the receiver is gone, with an error when the link breaks or the slave refuses.
-async fn remote_once(cfg: &RemoteConfig, source: &str, bands: usize, rate: u32, out: &mpsc::UnboundedSender<AudioFrame>) -> rgb::Result<()> {
+///
+/// The slave listens to its own sound device and does the analysis there; what comes back is the result, a few numbers per slice of sound.
+async fn remote_once(cfg: &RemoteConfig, source: &str, bands: usize, out: &mpsc::UnboundedSender<AudioFrame>) -> rgb::Result<()> {
     let (mut rd, mut wr, welcome) = handshake(cfg).await?;
-    write_message(&mut wr, KIND_CONTROL, &json(&Control::AudioStart { stream: 0, source: source.to_string(), rate, codec: Codec::Adpcm as u8 })).await?;
-    info!(slave = %welcome.name, source, "asked the slave for its sound");
-    let mut analyzer: Option<Analyzer> = None;
-    let mut last_sequence: Option<u32> = None;
+    write_message(&mut wr, KIND_CONTROL, &json(&Control::AnalyseStart { stream: 0, source: source.to_string(), bands })).await?;
+    info!(slave = %welcome.name, source, "asked the slave to listen and send what it hears in the sound");
+    // this connection only listens: it still has to say something now and then
+    let keep_alive = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(KEEP_ALIVE);
+        loop {
+            tick.tick().await;
+            if write_message(&mut wr, KIND_CONTROL, &json(&Control::Ping { id: micros(SystemTime::now()) })).await.is_err() {
+                return;
+            }
+        }
+    });
+    let _stop = AbortOnDrop(keep_alive);
     loop {
         let (kind, body) = read_message(&mut rd).await?;
         match kind {
-            KIND_REPLY => match parse::<Reply>(&body)? {
-                Reply::AudioStarted { rate, .. } => {
-                    let mut cfg = AnalyzerConfig::new(rate);
-                    cfg.bands = bands;
-                    // a low sample rate has no treble: keep the top band inside what there is
-                    cfg.max_hz = cfg.max_hz.min(rate as f32 * 0.45);
-                    analyzer = Some(Analyzer::new(cfg));
+            KIND_REPLY => {
+                if let Reply::AudioFailed { reason, .. } = parse::<Reply>(&body)? {
+                    return Err(rgb::Error::Other(reason));
                 }
-                Reply::AudioFailed { reason, .. } => return Err(rgb::Error::Other(reason)),
-                _ => {}
-            },
-            KIND_AUDIO => {
-                let p = AudioPacket::decode(&body)?;
-                // a packet that arrives late or twice is not worth analysing
-                if last_sequence.is_some_and(|l| p.sequence.wrapping_sub(l) as i32 <= 0) {
-                    continue;
-                }
-                last_sequence = Some(p.sequence);
-                let (Some(analyzer), Some(codec)) = (analyzer.as_mut(), Codec::from_byte(p.codec)) else { continue };
-                let Some(samples) = audio::codec::decode(codec, &p.data, p.samples as usize) else { continue };
-                for mut f in analyzer.push(&samples) {
-                    f.at = SystemTime::now();
-                    if out.send(f).is_err() {
-                        return Ok(());
-                    }
+            }
+            KIND_ANALYSIS => {
+                if out.send(AnalysisPacket::decode(&body)?.frame()).is_err() {
+                    return Ok(());
                 }
             }
             _ => {}
         }
+    }
+}
+
+/// Ends a task when it goes out of scope.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }

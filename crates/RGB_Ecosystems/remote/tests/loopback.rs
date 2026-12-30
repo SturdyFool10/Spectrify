@@ -208,7 +208,7 @@ async fn two_slaves_show_the_same_stamped_frame_at_the_same_moment() {
 }
 
 #[tokio::test]
-async fn sound_from_a_slave_reaches_the_master_compressed_and_lights_the_bands() {
+async fn sound_is_analysed_on_the_slave_and_only_the_result_reaches_the_master() {
     let s = slave(None, vec![]).await;
     let cfg = RemoteConfig { host: "127.0.0.1".into(), port: s.local_addr().port(), token: None, name: None };
     let sources = remote::AudioFrom::parse(&format!("127.0.0.1:{}={}", cfg.port, remote::server::TEST_TONE), &[], &None).unwrap();
@@ -356,4 +356,126 @@ async fn the_slave_can_say_what_each_light_is_showing() {
     devices[0].set_power(false).await.unwrap();
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(s.looks()[0].channels[&0].iter().all(|c| c.r + c.g + c.b == 0.0));
+}
+
+/// A device of another kind of backend.
+fn fake_of(id: &str, backend: &'static str) -> Box<dyn Device> {
+    let info = DeviceInfo::new(id, format!("Strip {id}"), backend, vec![ChannelDesc::new("main", Shape::strip(3))]);
+    Box::new(Fake { info, shown: Arc::new(Mutex::new(Vec::new())) })
+}
+
+#[tokio::test]
+async fn a_nightdriver_strip_is_not_lent_because_the_other_computer_reaches_it_itself() {
+    let (dev, _) = fake("a");
+    let s = slave(None, vec![dev, fake_of("nd", "nightdriver")]).await;
+    let found = backend(&s, None).discover(Duration::from_secs(2)).await.unwrap();
+    assert_eq!(found.iter().map(|d| d.info().name.clone()).collect::<Vec<_>>(), vec!["Strip a (Test PC)"], "only the one that is this computer's own");
+    // and not when it turns up later either
+    assert_eq!(s.add_devices(vec![fake_of("nd2", "nightdriver")]), 0);
+    assert_eq!(backend(&s, None).discover(Duration::from_secs(2)).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_device_found_after_the_start_is_lent_at_the_end_and_the_others_keep_their_numbers() {
+    let (a, _) = fake("a");
+    let s = slave(None, vec![a]).await;
+    let mut first = backend(&s, None).discover(Duration::from_secs(2)).await.unwrap();
+    assert_eq!(first.len(), 1);
+    let (b, _) = fake("b");
+    let (a_again, _) = fake("a");
+    assert_eq!(s.add_devices(vec![a_again, b]), 1, "the one it already lends is not lent twice");
+    // a master that was connected before still drives the same one
+    first[0].connect().await.unwrap();
+    first[0].submit(&pixels(9)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(s.looks()[0].channels.contains_key(&0) && !s.looks()[1].channels.contains_key(&0), "device 0 is still a");
+    // and one that looks now sees both
+    let now = backend(&s, None).discover(Duration::from_secs(2)).await.unwrap();
+    assert_eq!(now.iter().map(|d| d.info().id.clone()).collect::<Vec<_>>(), vec!["remote:test-pc:a", "remote:test-pc:b"]);
+}
+
+#[tokio::test]
+async fn a_slave_that_keeps_looking_lends_a_device_that_was_not_ready_when_it_started() {
+    let s = slave(None, vec![]).await;
+    assert!(backend(&s, None).discover(Duration::from_secs(2)).await.unwrap().is_empty());
+    let looks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = looks.clone();
+    s.keep_looking(Duration::from_millis(50), Duration::from_millis(100), move || {
+        let n = counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // the card is found on the third look
+        async move { if n >= 2 { vec![fake_of("gpu", "fake")] } else { Vec::new() } }
+    });
+    let mut found = 0;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        found = backend(&s, None).discover(Duration::from_secs(2)).await.unwrap().len();
+        if found > 0 {
+            break;
+        }
+    }
+    assert_eq!(found, 1, "it turned up without a restart");
+    let after = looks.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(after >= 3);
+    // it is not lent again by the looks that follow
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(backend(&s, None).discover(Duration::from_secs(2)).await.unwrap().len(), 1);
+    // and looking stops with the slave
+    s.stop();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let at_stop = looks.load(std::sync::atomic::Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(looks.load(std::sync::atomic::Ordering::Relaxed), at_stop, "no more looks after it stopped");
+}
+
+#[tokio::test]
+async fn a_connection_that_only_listens_to_sound_is_not_dropped_as_silent() {
+    // a slave that gives up on a master after two and a half seconds of silence (it is twenty in life)
+    let mut cfg = SlaveConfig::new("quick");
+    cfg.bind = ([127, 0, 0, 1], 0).into();
+    cfg.advertise = false;
+    cfg.master_idle = Duration::from_millis(2500);
+    let s = Slave::start(vec![], cfg).await.unwrap();
+    let source = remote::AudioFrom::parse(&format!("127.0.0.1:{}={}", s.local_addr().port(), remote::server::TEST_TONE), &[], &None).unwrap();
+    let (_hub, mut frames) = remote::AudioHub::start(vec![source], 16, 16_000);
+    let (mut last, mut longest_gap, mut n) = (tokio::time::Instant::now(), Duration::ZERO, 0);
+    let end = tokio::time::Instant::now() + Duration::from_secs(5);
+    while let Ok(Some(_)) = tokio::time::timeout_at(end, frames.recv()).await {
+        longest_gap = longest_gap.max(last.elapsed());
+        last = tokio::time::Instant::now();
+        n += 1;
+    }
+    assert!(n > 100, "only {n} frames in five seconds");
+    // dropped and asked for again, it would be quiet for the three seconds before it tries again
+    assert!(longest_gap < Duration::from_millis(900), "the sound stopped for {longest_gap:?}: the connection was dropped");
+    assert_eq!(s.state().masters, 1);
+}
+
+#[tokio::test]
+async fn the_slave_does_the_listening_and_sends_numbers_not_sound() {
+    use remote::proto::*;
+    let s = slave(None, vec![]).await;
+    let cfg = RemoteConfig { host: "127.0.0.1".into(), port: s.local_addr().port(), token: None, name: None };
+    let socket = tokio::net::TcpStream::connect(("127.0.0.1", cfg.port)).await.unwrap();
+    let (mut rd, mut wr) = socket.into_split();
+    write_message(&mut wr, KIND_CONTROL, &json(&Control::Hello { version: VERSION, token: None })).await.unwrap();
+    let (kind, _welcome) = read_message(&mut rd).await.unwrap();
+    assert_eq!(kind, KIND_REPLY);
+    write_message(&mut wr, KIND_CONTROL, &json(&Control::AnalyseStart { stream: 7, source: remote::server::TEST_TONE.into(), bands: 12 })).await.unwrap();
+    let (mut analysis, mut raw, mut biggest) = (0, 0, 0);
+    let end = tokio::time::Instant::now() + Duration::from_secs(2);
+    while let Ok(Ok((kind, body))) = tokio::time::timeout_at(end, read_message(&mut rd)).await {
+        match kind {
+            KIND_ANALYSIS => {
+                let p = AnalysisPacket::decode(&body).unwrap();
+                assert_eq!((p.stream, p.bands.len()), (7, 12), "the bands asked for");
+                biggest = biggest.max(body.len());
+                analysis += 1;
+            }
+            KIND_AUDIO => raw += 1,
+            _ => {}
+        }
+    }
+    assert!(analysis > 20, "{analysis} analysed slices");
+    assert_eq!(raw, 0, "no sound crossed the network");
+    assert!(biggest < 100, "a slice is a few numbers, not samples: {biggest} bytes");
 }

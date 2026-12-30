@@ -114,14 +114,22 @@ fn slave(args: Vec<String>) -> anyhow::Result<()> {
     let tokio = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     tokio.block_on(async move {
         let found = registry::build(&config.devices).devices(Duration::from_secs(4)).await;
-        anyhow::ensure!(!found.is_empty(), "no lights were found to lend: configure some under \"devices\" or add --discover, --linux-leds, --hid");
+        if found.is_empty() {
+            // not an error: a light that is not ready yet (a graphics card OpenRGB has not found, a bus) is lent when it is found
+            tracing::warn!("no lights were found to lend yet: configure some under \"devices\" or add --discover, --linux-leds, --graphics-card, --hid; looking again");
+        }
         let host = std::env::var("HOSTNAME").ok().or_else(|| std::fs::read_to_string("/etc/hostname").ok().map(|h| h.trim().to_string())).filter(|h| !h.is_empty()).unwrap_or_else(|| "Spectrify".into());
         let mut slave_config = backends::remote::SlaveConfig::new(name.unwrap_or(host));
         slave_config.bind = ([0, 0, 0, 0], port).into();
         slave_config.token = token;
         slave_config.advertise = announce;
         slave_config.allow_audio = share_audio;
+        let devices = config.devices.clone();
         let slave = backends::remote::Slave::start(found, slave_config).await.context("starting Remote Control")?;
+        slave.keep_looking(Duration::from_secs(5), Duration::from_secs(60), move || {
+            let devices = devices.clone();
+            async move { registry::build(&devices).devices(Duration::from_secs(4)).await }
+        });
         info!(port = slave.local_addr().port(), "Remote Control: Ctrl+C to stop");
         tokio::signal::ctrl_c().await?;
         Ok(())

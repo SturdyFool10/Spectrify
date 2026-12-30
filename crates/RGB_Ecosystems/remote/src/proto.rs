@@ -9,7 +9,7 @@ use std::io;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 pub const DEFAULT_PORT: u16 = 49300;
 /// What a slave advertises itself as on the local network.
 pub const SERVICE: &str = "_spectrify-slave._tcp.local.";
@@ -20,6 +20,8 @@ pub const KIND_CONTROL: u8 = 1;
 pub const KIND_SUBMIT: u8 = 2;
 pub const KIND_REPLY: u8 = 3;
 pub const KIND_AUDIO: u8 = 4;
+/// What a slave made of its own sound: the bands, level and beat of each slice of it (see [`AnalysisPacket`]).
+pub const KIND_ANALYSIS: u8 = 5;
 
 /// Master to slave.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -34,6 +36,10 @@ pub enum Control {
     Ping { id: i64 },
     /// Record `source` (`default`, `loopback`, or a name from the slave's list) and send it back as audio packets, resampled to at most `rate`.
     AudioStart { stream: u16, source: String, rate: u32, codec: u8 },
+    /// Listen to `source` on the slave, work out here what it is (the level, the `bands` bands of its spectrum, the beat) and send that back as
+    /// analysis packets. Nothing of the sound itself crosses the network: the slave is the one that listens and does the sums, and the master only
+    /// hands the result to the shaders. Stopped with `AudioStop`.
+    AnalyseStart { stream: u16, source: String, bands: usize },
     AudioStop { stream: u16 },
 }
 
@@ -244,9 +250,77 @@ impl AudioPacket {
     }
 }
 
+/// One slice of a slave's sound, analysed: what a sound effect reacts to.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AnalysisPacket {
+    pub stream: u16,
+    /// When the slice was of, on the slave's clock (microseconds since the Unix epoch).
+    pub captured_micros: i64,
+    pub level: f32,
+    pub peak: f32,
+    pub beat: bool,
+    pub beat_strength: f32,
+    pub bands: Vec<f32>,
+}
+
+impl AnalysisPacket {
+    pub fn of(stream: u16, f: &rgb::AudioFrame) -> AnalysisPacket {
+        AnalysisPacket { stream, captured_micros: micros(f.at), level: f.level, peak: f.peak, beat: f.beat, beat_strength: f.beat_strength, bands: f.bands.clone() }
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(24 + 4 * self.bands.len());
+        out.extend_from_slice(&self.stream.to_le_bytes());
+        out.extend_from_slice(&self.captured_micros.to_le_bytes());
+        out.extend_from_slice(&self.level.to_le_bytes());
+        out.extend_from_slice(&self.peak.to_le_bytes());
+        out.extend_from_slice(&self.beat_strength.to_le_bytes());
+        out.push(self.beat as u8);
+        out.push(self.bands.len().min(255) as u8);
+        for b in self.bands.iter().take(255) {
+            out.extend_from_slice(&b.to_le_bytes());
+        }
+        out
+    }
+
+    pub fn decode(b: &[u8]) -> io::Result<AnalysisPacket> {
+        if b.len() < 24 {
+            return Err(bad("an analysis packet ends early"));
+        }
+        let f = |at: usize| f32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
+        let count = b[23] as usize;
+        let body = b.get(24..24 + 4 * count).ok_or_else(|| bad("an analysis packet ends early"))?;
+        Ok(AnalysisPacket {
+            stream: u16::from_le_bytes([b[0], b[1]]),
+            captured_micros: i64::from_le_bytes(b[2..10].try_into().unwrap()),
+            level: f(10),
+            peak: f(14),
+            beat_strength: f(18),
+            beat: b[22] != 0,
+            bands: body.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect(),
+        })
+    }
+
+    /// As a frame for the effects, stamped with the moment it arrived here (the slave's clock is not this one's).
+    pub fn frame(&self) -> rgb::AudioFrame {
+        rgb::AudioFrame { bands: self.bands.clone(), level: self.level, peak: self.peak, beat: self.beat, beat_strength: self.beat_strength, at: SystemTime::now() }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_analysis_packet_survives_the_wire() {
+        let f = rgb::AudioFrame { bands: (0..16).map(|i| i as f32 / 16.0).collect(), level: 0.4, peak: 0.9, beat: true, beat_strength: 0.7, at: SystemTime::now() };
+        let p = AnalysisPacket::of(3, &f);
+        let back = AnalysisPacket::decode(&p.encode()).unwrap();
+        assert_eq!(back, p);
+        assert!(back.frame().beat && back.frame().bands == f.bands);
+        assert!(AnalysisPacket::decode(&p.encode()[..30]).is_err(), "cut short");
+        assert!(AnalysisPacket::decode(&[0; 5]).is_err());
+    }
 
     #[test]
     fn every_pixel_kind_survives_the_wire() {

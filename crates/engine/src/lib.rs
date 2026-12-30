@@ -325,10 +325,10 @@ impl Engine {
         v
     }
 
-    /// True if any assigned effect reacts to sound, so the app only opens an audio device when it matters.
+    /// True if sound could change a colour on a light: an effect that reacts to it is running on some zone that is there, and (for a layer) is
+    /// switched on, or still fading out, and not fully transparent. The app only listens to a sound device while this is so.
     pub fn needs_audio(&self) -> bool {
-        let s = self.state.lock().unwrap();
-        s.scene.all_specs().any(|spec| s.programs.get(&spec.program).is_some_and(|l| l.program.audio_reactive))
+        self.state.lock().unwrap().sound_could_matter()
     }
 
     pub fn push_audio(&self, audio: AudioFrame) {
@@ -572,6 +572,20 @@ impl State {
             .filter(|l| !l.plan.is_empty())
             .collect();
         self.plan = plan;
+    }
+
+    /// Whether sound could change a colour. This looks only at what the user has chosen (which effects run, whether a layer is switched on, its
+    /// opacity setting), never at anything that is the result of there being no sound: a sound layer steps aside when it hears nothing, fades
+    /// in from nothing, and may draw nothing at all until the sound arrives. If those counted as "nothing to hear", a sound effect could never
+    /// start, because it would be waiting for sound that nothing listens for.
+    fn sound_could_matter(&self) -> bool {
+        let reactive = |program: &str| self.programs.get(program).is_some_and(|l| l.program.audio_reactive);
+        if self.dirty {
+            // not yet worked out which zones run what: by the scene
+            let base = self.scene.default.iter().chain(self.scene.overrides.iter().map(|o| &o.effect)).any(|e| reactive(&e.program));
+            return base || self.scene.layers.iter().any(|a| a.layer.enabled && a.layer.opacity > 0.0 && reactive(&a.layer.effect.program));
+        }
+        self.groups.iter().any(|g| reactive(&g.spec.program)) || self.layers.iter().any(|l| (l.layer.enabled || l.level > 0.0) && l.layer.opacity > 0.0 && reactive(&l.layer.effect.program))
     }
 
     /// Whether the effect `program` reacts to sound. (Loads it if it was not yet, so the first frame knows.)
@@ -1121,5 +1135,80 @@ mod preview_tests {
         assert!(lit(0.1) > lit(0.016), "a slow frame lights the stretch the head crossed, not one spot");
         let flash = lit(30.0);
         assert!(flash <= 40, "a long stall must not light the whole strip: {flash}");
+    }
+
+    #[test]
+    fn sound_is_needed_only_by_a_sound_effect_that_is_on_and_could_show() {
+        let engine = strip_engine();
+        let meter = |enabled: bool, opacity: f32| {
+            let mut layer = Layer::new(EffectSpec::new("vu_meter"));
+            layer.enabled = enabled;
+            layer.opacity = opacity;
+            let mut scene = Scene::all(EffectSpec::new("solid"));
+            scene.layers.push(effects::LayerAssignment { fixture: None, zone: None, layer });
+            scene
+        };
+        for (scene, needed, why) in [(meter(true, 1.0), true, "a meter that is on"), (meter(false, 1.0), false, "switched off"), (meter(true, 0.0), false, "fully transparent"), (Scene::all(EffectSpec::new("solid")), false, "no sound effect at all")] {
+            engine.set_scene(scene);
+            assert_eq!(engine.needs_audio(), needed, "{why}, before the frame");
+            engine.tick(0.0, 0.016);
+            assert_eq!(engine.needs_audio(), needed, "{why}, after it");
+        }
+        // a sound effect for a light that is not there (away) changes no colour
+        engine.set_scene(meter(true, 1.0));
+        engine.set_offline(["dev:1".to_string()].into());
+        engine.tick(0.0, 0.016);
+        assert!(!engine.needs_audio(), "its only light is away");
+        engine.set_offline(HashSet::new());
+        engine.tick(0.0, 0.016);
+        assert!(engine.needs_audio());
+        // and an effect that is fading out still counts, until it has gone
+        let mut fading = meter(true, 1.0);
+        fading.layers[0].layer.ease = effects::Ease { secs: 1.0, curve: effects::EaseCurve::Linear };
+        engine.set_scene(fading.clone());
+        // (with sound playing: with none a sound layer is already out of the way, and has nothing left to fade)
+        for i in 0..12 {
+            engine.push_audio(loud());
+            engine.tick(i as f32 * 0.1, 0.1);
+        }
+        fading.layers[0].layer.enabled = false;
+        engine.set_scene(fading);
+        engine.push_audio(loud());
+        engine.tick(1.3, 0.1);
+        assert!(engine.needs_audio(), "still on its way out");
+        for i in 0..14 {
+            engine.push_audio(loud());
+            engine.tick(1.4 + i as f32 * 0.1, 0.1);
+        }
+        assert!(!engine.needs_audio(), "gone");
+    }
+
+    #[test]
+    fn a_sound_effect_that_is_out_of_the_way_because_it_has_heard_nothing_still_asks_for_sound_and_starts_when_it_comes() {
+        let engine = strip_engine();
+        // an effect that draws nothing at all (fully transparent) until it hears something, with an ease on top
+        engine
+            .register_program("shy", "//! audio\nfloat4 effect(Sample s) { Audio a = audio(); return float4(0.0, 1.0, 0.0, a.level > 0.05 ? 1.0 : 0.0); }")
+            .unwrap();
+        let mut layer = Layer::new(EffectSpec::new("shy"));
+        layer.ease = effects::Ease { secs: 1.0, curve: effects::EaseCurve::Linear };
+        let mut scene = Scene::all(EffectSpec::new("solid").color("color", Color::new(0.0, 0.0, 1.0)));
+        scene.layers.push(effects::LayerAssignment { fixture: None, zone: None, layer });
+        engine.set_scene(scene);
+        assert!(engine.needs_audio(), "before the first frame");
+        // minutes of silence: it is aside, at nothing, drawing nothing, and still it is waiting for sound
+        for i in 0..400 {
+            engine.tick(i as f32 * 0.1, 0.1);
+        }
+        assert!(engine.needs_audio(), "silent for a long time, and still asking: otherwise sound could never start it");
+        assert!(first(&engine).b > 0.99 && first(&engine).g < 0.01, "and it shows nothing yet");
+        // the sound arrives (the listening that was asked for starts): it shows, easing in
+        let mut t = 40.0;
+        for _ in 0..60 {
+            engine.push_audio(loud());
+            engine.tick(t, 0.1);
+            t += 0.1;
+        }
+        assert!(first(&engine).g > 0.99, "it came in: {:?}", first(&engine));
     }
 }

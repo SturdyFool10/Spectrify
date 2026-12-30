@@ -56,6 +56,8 @@ pub struct Daemon {
     /// Where the devices to run come from (the settings' scan and the configuration), and the lights to lend: replaceable, so it can be tried with none.
     devices_for: fn(&Settings) -> Devices,
     lend: Lend,
+    /// Whether the lights to lend are looked for again now and then (not when they are made up for a test).
+    rescan: bool,
     status: String,
 }
 
@@ -105,17 +107,12 @@ impl Daemon {
             files_checked: Instant::now(),
             devices_for: real_devices,
             lend: Box::new(|_| Vec::new()),
+            rescan: true,
             status: String::new(),
         };
         d.lend = {
             let handle = d.tokio.handle().clone();
-            Box::new(move |s: &Settings| {
-                let mut devices = live::device_config(&s.scan, &s.remote_control);
-                devices.remote.clear();
-                devices.remote_auto = false;
-                let timeout = Duration::from_secs_f32(s.scan.timeout_secs.max(0.1));
-                handle.block_on(registry::build(&crate::add_device::with_saved(devices)).devices(timeout))
-            })
+            Box::new(move |s: &Settings| handle.block_on(scan_lights(s.clone())))
         };
         d.load_layout();
         Ok(d)
@@ -125,6 +122,7 @@ impl Daemon {
     pub fn with_devices(mut self, devices_for: fn(&Settings) -> Devices, lend: impl FnMut(&Settings) -> Vec<Box<dyn rgb::Device>> + Send + 'static) -> Daemon {
         self.devices_for = devices_for;
         self.lend = Box::new(lend);
+        self.rescan = false;
         self
     }
 
@@ -242,7 +240,16 @@ impl Daemon {
         config.advertise = s.advertise;
         config.allow_audio = s.audio;
         let lights = found.len();
-        match self.tokio.block_on(backends::remote::Slave::start(found, config)) {
+        let (rescan, settings) = (self.rescan, self.settings.clone());
+        let started = self.tokio.block_on(async move {
+            let slave = backends::remote::Slave::start(found, config).await?;
+            // what was not there yet when this looked (a graphics card OpenRGB finds a minute after it starts, a bus that is not ready) is lent when it is
+            if rescan {
+                slave.keep_looking(Duration::from_secs(5), Duration::from_secs(60), move || scan_lights(settings.clone()));
+            }
+            Ok::<_, std::io::Error>(slave)
+        });
+        match started {
             Ok(slave) => {
                 info!(port = slave.local_addr().port(), lights, "daemon: listening for a computer to take control");
                 self.commands_seen = slave.state().commands;
@@ -390,6 +397,15 @@ impl Daemon {
         self.stop_alone();
         self.slave = None;
     }
+}
+
+/// The lights on this computer, to lend to another that controls it.
+async fn scan_lights(s: Settings) -> Vec<Box<dyn rgb::Device>> {
+    let mut devices = live::device_config(&s.scan, &s.remote_control);
+    devices.remote.clear();
+    devices.remote_auto = false;
+    let timeout = Duration::from_secs_f32(s.scan.timeout_secs.max(0.1));
+    registry::build(&crate::add_device::with_saved(devices)).devices(timeout).await
 }
 
 /// What this computer calls itself on the network.
