@@ -93,6 +93,11 @@ impl Preview {
         self.engine.try_tick(time, dt)
     }
 
+    /// [`tick`](Self::tick) at a moment of the effects' clock, which fades across each turn of it.
+    pub fn tick_at(&self, clock: effects::Clock, dt: f32) -> bool {
+        self.engine.try_tick_at(clock, dt)
+    }
+
     /// Whether the effect on the stage reacts to sound.
     pub fn needs_audio(&self) -> bool {
         self.engine.needs_audio()

@@ -322,7 +322,7 @@ impl Gui {
         }
         let demo = heard.is_none();
         pv.push_audio(heard.unwrap_or_else(|| preview::demo_audio(time, &mut self.stage_beat)));
-        pv.tick(time, dt);
+        pv.tick_at(effects::clock_at(now.duration_since(self.stage_clock.0)), dt);
         self.stage_demo = demo;
         let (cols, rows) = (pv.cols, pv.rows);
         if pv.needs_audio() {

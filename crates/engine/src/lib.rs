@@ -9,7 +9,7 @@
 pub use effects::{Override, Scene};
 
 use canvas::{Canvas, Object, SamplePlan};
-use effects::{stdlib, AudioTracker, Compiled, EffectSpec, FrameInputs, Layer, Program, Runtime};
+use effects::{stdlib, Clock, AudioTracker, Compiled, EffectSpec, FrameInputs, Layer, Program, Runtime};
 use rgb::{AudioFrame, Color, Fixture, Frame};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -63,6 +63,18 @@ struct LayerGroup {
     layer: Layer,
     plan: SamplePlan,
     state: Vec<f32>,
+    key: LayerKey,
+    /// How far on the layer is (`0..=1`, before its ease curve): moves towards 1 while it is enabled and 0 while not, at the pace of its ease.
+    level: f32,
+    /// Not yet seen by a frame: it starts as it should be, with nothing to fade from.
+    fresh: bool,
+}
+
+/// What tells one layer from another when the scene is replaced, so a layer that is part-way through a fade keeps going.
+type LayerKey = (Option<String>, Option<String>, String);
+
+fn layer_key(a: &effects::LayerAssignment) -> LayerKey {
+    (a.fixture.clone(), a.zone.clone(), a.layer.effect.program.clone())
 }
 
 struct State {
@@ -93,6 +105,8 @@ struct State {
     warned: std::collections::HashSet<String>,
     /// Effects that failed to compile when first used: not tried again every frame (a compile is slow and costs memory) until a new version is registered.
     failed: std::collections::HashSet<String>,
+    /// The clock at the last frame, to see it start over.
+    clock_seen: f32,
 }
 
 #[derive(Clone)]
@@ -153,6 +167,7 @@ impl Engine {
             pointer: Arc::default(),
             warned: Default::default(),
             failed: Default::default(),
+            clock_seen: 0.0,
         };
         // The standard effects are listed now and compiled the first time a scene uses them (each one is a Slang compile
         // plus a JIT, so doing all of them up front would cost seconds of start-up for effects nobody asked for).
@@ -288,15 +303,25 @@ impl Engine {
 
     /// Render one frame.
     pub fn tick(&self, time: f32, dt: f32) {
-        self.state.lock().unwrap().tick(time, dt);
+        self.state.lock().unwrap().tick(Clock::plain(time), dt);
+    }
+
+    /// [`tick`](Self::tick) at a moment of the effects' clock, which for a few seconds after each turn of it fades from the clock before the turn.
+    pub fn tick_at(&self, clock: Clock, dt: f32) {
+        self.state.lock().unwrap().tick(clock, dt);
     }
 
     /// [`tick`](Self::tick) for a caller that must not wait (a window drawing a preview): `false`, and no frame, if the engine is busy (an
     /// effect is being compiled).
     pub fn try_tick(&self, time: f32, dt: f32) -> bool {
+        self.try_tick_at(Clock::plain(time), dt)
+    }
+
+    /// [`try_tick`](Self::try_tick) at a moment of the effects' clock (see [`tick_at`](Self::tick_at)).
+    pub fn try_tick_at(&self, clock: Clock, dt: f32) -> bool {
         match self.state.try_lock() {
             Ok(mut s) => {
-                s.tick(time, dt);
+                s.tick(clock, dt);
                 true
             }
             Err(_) => false,
@@ -319,7 +344,7 @@ impl Engine {
                 while !flag.load(std::sync::atomic::Ordering::Relaxed) {
                     let now = Instant::now();
                     let interval = now.duration_since(last).as_secs_f32();
-                    engine.tick(now.duration_since(start).as_secs_f32(), interval);
+                    engine.tick_at(effects::clock_at(now.duration_since(start)), interval);
                     last = now;
                     next += period;
                     let after = Instant::now();
@@ -434,6 +459,7 @@ impl State {
 
     fn rebuild(&mut self) {
         self.dirty = false;
+
         let plan = self.canvas.plan();
         let mut keys: HashMap<(usize, usize), usize> = HashMap::new();
         let mut specs: Vec<EffectSpec> = Vec::new();
@@ -457,17 +483,26 @@ impl State {
             .filter(|g| !g.plan.is_empty())
             .collect();
         let canvas = &self.canvas;
+        // how far on each layer was, to carry over to its replacement: a layer switched off a moment ago is still fading
+        let mut before: Vec<Option<(LayerKey, f32)>> = self.layers.iter().map(|l| Some((l.key.clone(), l.level))).collect();
         self.layers = self
             .scene
             .layers
             .iter()
-            .map(|a| LayerGroup {
-                plan: plan.filtered(|o, z| {
-                    let object = &canvas.objects[o];
-                    a.applies_to(&object.fixture, &object.zones[z].name) && !offline_zone(canvas, &self.offline, o, z)
-                }),
-                layer: a.layer.clone(),
-                state: Vec::new(),
+            .map(|a| {
+                let key = layer_key(a);
+                let level = before.iter_mut().find(|b| b.as_ref().is_some_and(|(k, _)| *k == key)).and_then(Option::take).map(|(_, level)| level);
+                LayerGroup {
+                    plan: plan.filtered(|o, z| {
+                        let object = &canvas.objects[o];
+                        a.applies_to(&object.fixture, &object.zones[z].name) && !offline_zone(canvas, &self.offline, o, z)
+                    }),
+                    layer: a.layer.clone(),
+                    state: Vec::new(),
+                    key,
+                    fresh: level.is_none(),
+                    level: level.unwrap_or(0.0),
+                }
             })
             .filter(|l| !l.plan.is_empty())
             .collect();
@@ -528,7 +563,60 @@ impl State {
         *self.preview.lock().unwrap() = out;
     }
 
-    fn tick(&mut self, time: f32, dt: f32) {
+    /// One colour per LED of the whole canvas for `inputs`: base effects write it, layers composite over it. `advance` says this is the frame
+    /// itself, whose effects keep what they remember and whose layers fade on; if not, it is a second look at the same moment (see the turn of
+    /// the clock) that changes nothing.
+    fn compose(&mut self, inputs: &FrameInputs, advance: bool) -> Vec<Color> {
+        let mut colors = vec![Color::BLACK; self.plan.len()];
+        let mut groups = std::mem::take(&mut self.groups);
+        for g in &mut groups {
+            let mut scratch;
+            let state = if advance {
+                &mut g.state
+            } else {
+                scratch = g.state.clone();
+                &mut scratch
+            };
+            if let Some(out) = self.evaluate(&g.spec, &g.plan, state, inputs) {
+                for (p, id) in out.iter().zip(&g.plan.origin) {
+                    colors[*id] = Color::new(p[0], p[1], p[2]) * p[3];
+                }
+            }
+        }
+        self.groups = groups;
+        let mut layers = std::mem::take(&mut self.layers);
+        let sound_off = self.since_sound > SOUND_TIMEOUT;
+        for l in &mut layers {
+            // A layer made of sound has nothing to show while there is none: it steps aside for the layers under it. Stepping aside and coming
+            // back, like being switched off and on, fades at the layer's own pace.
+            let aside = sound_off && self.reacts_to_sound(&l.layer.effect.program);
+            let target = if l.layer.enabled && !aside { 1.0 } else { 0.0 };
+            if advance {
+                l.level = if std::mem::take(&mut l.fresh) { target } else { l.layer.ease.step(l.level, target, inputs.dt) };
+            }
+            if l.level <= 0.0 {
+                continue;
+            }
+            let mut scratch;
+            let state = if advance {
+                &mut l.state
+            } else {
+                scratch = l.state.clone();
+                &mut scratch
+            };
+            if let Some(out) = self.evaluate(&l.layer.effect, &l.plan, state, inputs) {
+                let shown = l.layer.ease.shown(l.level);
+                for (p, id) in out.iter().zip(&l.plan.origin) {
+                    colors[*id] = colors[*id].blend(Color::new(p[0], p[1], p[2]), l.layer.blend, l.layer.opacity * shown * p[3]);
+                }
+            }
+        }
+        self.layers = layers;
+        colors
+    }
+
+    fn tick(&mut self, clock: Clock, dt: f32) {
+        let time = clock.time;
         // when this frame's picture is of: lights are stamped with it, not with the moment the frame finished computing
         let rendered_at = std::time::SystemTime::now();
         if self.dirty {
@@ -540,36 +628,29 @@ impl State {
         } else {
             self.since_sound = (self.since_sound + dt).min(1.0e6);
         }
+        // the clock started over (see `effects::CLOCK_WRAP`): what was stamped on it moves back with it
+        if time + 1.0 < self.clock_seen {
+            self.tracker.rewind(effects::CLOCK_WRAP);
+        }
+        self.clock_seen = time;
         let state = self.tracker.update_at(audio.as_ref(), dt, time).clone();
         let (pointer, pointer_down) = *self.pointer.lock().unwrap();
-        let inputs = FrameInputs { time, dt, frame: self.frame, audio: state, extras: effects::Extras { date: effects::local_date_now(), pointer, pointer_down } };
+        let extras = effects::Extras { date: effects::local_date_now(), pointer, pointer_down };
+        let inputs = FrameInputs { time, dt, frame: self.frame, audio: state.clone(), extras: extras.clone() };
         self.frame = self.frame.wrapping_add(1);
 
-        // One colour per LED of the whole canvas: base effects write it, layers composite over it.
-        let mut colors = vec![Color::BLACK; self.plan.len()];
-        let mut groups = std::mem::take(&mut self.groups);
-        for g in &mut groups {
-            if let Some(out) = self.evaluate(&g.spec, &g.plan, &mut g.state, &inputs) {
-                for (p, id) in out.iter().zip(&g.plan.origin) {
-                    colors[*id] = Color::new(p[0], p[1], p[2]) * p[3];
-                }
+        let mut colors = self.compose(&inputs, true);
+        // just after a turn of the clock: the picture the clock before it would have made, mixed in, fading out
+        if let Some((old_time, weight)) = clock.before.filter(|(_, w)| *w > 0.0) {
+            let mut old_audio = state;
+            for t in old_audio.beat_times.iter_mut().filter(|t| **t > effects::NO_BEAT * 0.5) {
+                *t += effects::CLOCK_WRAP;
+            }
+            let old = self.compose(&FrameInputs { time: old_time, dt, frame: inputs.frame, audio: old_audio, extras }, false);
+            for (c, o) in colors.iter_mut().zip(old) {
+                *c = Color::new(c.r + (o.r - c.r) * weight, c.g + (o.g - c.g) * weight, c.b + (o.b - c.b) * weight);
             }
         }
-        self.groups = groups;
-        let mut layers = std::mem::take(&mut self.layers);
-        let sound_off = self.since_sound > SOUND_TIMEOUT;
-        for l in &mut layers {
-            // a layer made of sound has nothing to show while there is none: it steps aside for the layers under it
-            if sound_off && self.reacts_to_sound(&l.layer.effect.program) {
-                continue;
-            }
-            if let Some(out) = self.evaluate(&l.layer.effect, &l.plan, &mut l.state, &inputs) {
-                for (p, id) in out.iter().zip(&l.plan.origin) {
-                    colors[*id] = colors[*id].blend(Color::new(p[0], p[1], p[2]), l.layer.blend, l.layer.opacity * p[3]);
-                }
-            }
-        }
-        self.layers = layers;
         self.publish_preview(&colors);
 
         let mut frames: HashMap<(String, usize), Frame> = HashMap::new();
@@ -715,5 +796,168 @@ mod preview_tests {
             engine.tick(i as f32 * 0.02, 0.02);
         }
         assert!(first(&engine).r > 0.9, "a plain layer shows with no sound at all");
+    }
+
+    fn strip_engine() -> Engine {
+        let engine = Engine::new(Box::new(runtime_cpu::CpuRuntime::new(0)), 30.0).unwrap();
+        engine.edit_canvas(|c| {
+            let mut o = canvas::Object::new("strip", "dev:1");
+            o.zones.push(canvas::Zone::new("main", 0, 0, canvas::ZoneLayout::Line { count: 4, length: 3.0 }));
+            c.place(o);
+        });
+        engine
+    }
+
+    fn red_layer(enabled: bool, secs: f32, curve: effects::EaseCurve) -> effects::LayerAssignment {
+        let mut layer = Layer::new(EffectSpec::new("solid").color("color", Color::new(1.0, 0.0, 0.0)));
+        layer.enabled = enabled;
+        layer.ease = effects::Ease { secs, curve };
+        effects::LayerAssignment { fixture: None, zone: None, layer }
+    }
+
+    fn blue_with(layer: effects::LayerAssignment) -> Scene {
+        let mut scene = Scene::all(EffectSpec::new("solid").color("color", Color::new(0.0, 0.0, 1.0)));
+        scene.layers.push(layer);
+        scene
+    }
+
+    #[test]
+    fn a_layer_switched_on_fades_in_over_its_ease_time_and_off_again_the_same_way() {
+        let engine = strip_engine();
+        engine.set_scene(blue_with(red_layer(false, 2.0, effects::EaseCurve::Linear)));
+        engine.tick(0.0, 0.0);
+        assert!(first(&engine).r < 0.01, "off to begin with");
+        // switched on: half way after a second of two
+        engine.set_scene(blue_with(red_layer(true, 2.0, effects::EaseCurve::Linear)));
+        let mut t = 0.0;
+        for _ in 0..100 {
+            engine.tick(t, 0.01);
+            t += 0.01;
+        }
+        let half = first(&engine);
+        assert!((half.r - 0.5).abs() < 0.03 && (half.b - 0.5).abs() < 0.03, "half way: {half:?}");
+        for _ in 0..150 {
+            engine.tick(t, 0.01);
+            t += 0.01;
+        }
+        assert!(first(&engine).r > 0.99, "all the way");
+        // switched off again: the fade out starts from where it is, not from nothing
+        engine.set_scene(blue_with(red_layer(false, 2.0, effects::EaseCurve::Linear)));
+        for _ in 0..100 {
+            engine.tick(t, 0.01);
+            t += 0.01;
+        }
+        let half = first(&engine);
+        assert!((half.r - 0.5).abs() < 0.03, "half way out: {half:?}");
+        for _ in 0..150 {
+            engine.tick(t, 0.01);
+            t += 0.01;
+        }
+        assert!(first(&engine).r < 0.01 && first(&engine).b > 0.99, "gone");
+    }
+
+    #[test]
+    fn the_ease_curve_shapes_the_fade_and_no_ease_is_at_once() {
+        let at_a_quarter = |curve| {
+            let engine = strip_engine();
+            engine.set_scene(blue_with(red_layer(false, 1.0, curve)));
+            engine.tick(0.0, 0.0);
+            engine.set_scene(blue_with(red_layer(true, 1.0, curve)));
+            for i in 0..25 {
+                engine.tick(i as f32 * 0.01, 0.01);
+            }
+            first(&engine).r
+        };
+        let (slow_start, linear, quick_start) = (at_a_quarter(effects::EaseCurve::EaseIn), at_a_quarter(effects::EaseCurve::Linear), at_a_quarter(effects::EaseCurve::EaseOut));
+        assert!(slow_start < linear && linear < quick_start, "{slow_start} {linear} {quick_start}");
+
+        let engine = strip_engine();
+        engine.set_scene(blue_with(red_layer(false, 0.0, effects::EaseCurve::Linear)));
+        engine.tick(0.0, 0.0);
+        engine.set_scene(blue_with(red_layer(true, 0.0, effects::EaseCurve::Linear)));
+        engine.tick(0.01, 0.01);
+        assert!(first(&engine).r > 0.99, "no ease time: on in the first frame");
+    }
+
+    #[test]
+    fn the_picture_fades_across_a_turn_of_the_clock_instead_of_jumping() {
+        let engine = strip_engine();
+        engine.set_scene(Scene::all(EffectSpec::new("rainbow")));
+        let at = |clock: Clock| {
+            engine.tick_at(clock, 0.016);
+            first(&engine)
+        };
+        let new = at(Clock { time: 0.4, before: None });
+        let old = at(Clock { time: 0.4, before: Some((3600.9, 1.0)) });
+        let mid = at(Clock { time: 0.4, before: Some((3600.9, 0.5)) });
+        assert!((new.r - old.r).abs() + (new.g - old.g).abs() + (new.b - old.b).abs() > 0.05, "the clock before the turn shows something else: {new:?} {old:?}");
+        for (m, (a, b)) in [(mid.r, (new.r, old.r)), (mid.g, (new.g, old.g)), (mid.b, (new.b, old.b))] {
+            assert!((m - (a + b) / 2.0).abs() < 0.01, "half way between the two: {mid:?} from {new:?} and {old:?}");
+        }
+        // when the fade is over the picture is the new clock's alone
+        assert_eq!(at(Clock { time: 0.4, before: Some((3600.9, 0.0)) }), new);
+    }
+
+    #[test]
+    fn a_sound_layer_eases_out_when_the_sound_stops_and_in_when_it_returns_at_the_pace_of_its_ease() {
+        let engine = Engine::new(Box::new(runtime_cpu::CpuRuntime::new(0)), 30.0).unwrap();
+        engine.edit_canvas(|c| {
+            let mut o = canvas::Object::new("strip", "dev:1");
+            o.zones.push(canvas::Zone::new("main", 0, 0, canvas::ZoneLayout::Line { count: 4, length: 3.0 }));
+            c.place(o);
+        });
+        let mut meter = Layer::new(EffectSpec::new("vu_meter"));
+        meter.ease = effects::Ease { secs: 2.0, curve: effects::EaseCurve::Linear };
+        let mut scene = Scene::all(EffectSpec::new("solid").color("color", Color::new(0.0, 0.0, 1.0)));
+        scene.layers.push(effects::LayerAssignment { fixture: None, zone: None, layer: meter });
+        engine.set_scene(scene);
+        // started in silence: the meter is simply not there, it does not fade out from being there
+        engine.tick(0.0, 0.016);
+        let c = first(&engine);
+        assert!(c.b > 0.99 && c.g < 0.01, "no flash of the meter at the start: {c:?}");
+        // sound: it fades in over its two seconds, not at once
+        let mut t = 0.0;
+        for _ in 0..62 {
+            engine.push_audio(loud());
+            engine.tick(t, 0.016);
+            t += 0.016;
+        }
+        let c = first(&engine);
+        assert!(c.g > 0.35 && c.g < 0.65, "about half in after a second: {c:?}");
+        for _ in 0..80 {
+            engine.push_audio(loud());
+            engine.tick(t, 0.016);
+            t += 0.016;
+        }
+        assert!(first(&engine).g > 0.99, "all in");
+        // silence: held for the second, then it fades out over two more
+        for _ in 0..(SOUND_TIMEOUT / 0.016) as usize + 2 {
+            engine.push_audio(AudioFrame::silence(16));
+            engine.tick(t, 0.016);
+            t += 0.016;
+        }
+        assert!(first(&engine).g > 0.95, "still there at the end of the second");
+        for _ in 0..62 {
+            engine.push_audio(AudioFrame::silence(16));
+            engine.tick(t, 0.016);
+            t += 0.016;
+        }
+        let c = first(&engine);
+        assert!(c.g > 0.35 && c.g < 0.65, "about half out a second later: {c:?}");
+        for _ in 0..100 {
+            engine.push_audio(AudioFrame::silence(16));
+            engine.tick(t, 0.016);
+            t += 0.016;
+        }
+        let c = first(&engine);
+        assert!(c.b > 0.99 && c.g < 0.01, "gone: {c:?}");
+        // and back with the sound, easing in again
+        for _ in 0..62 {
+            engine.push_audio(loud());
+            engine.tick(t, 0.016);
+            t += 0.016;
+        }
+        let c = first(&engine);
+        assert!(c.g > 0.35 && c.g < 0.65, "easing in again: {c:?}");
     }
 }

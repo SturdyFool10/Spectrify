@@ -1,3 +1,4 @@
+use crate::ease::Ease;
 use crate::spec::EffectSpec;
 use rgb::BlendMode;
 use serde::{Deserialize, Serialize};
@@ -26,11 +27,29 @@ pub struct Layer {
     /// `0..=1`; multiplied by the effect's own alpha (the fourth component it returns).
     #[serde(default = "one")]
     pub opacity: f32,
+    /// Switched on. A layer that is off is still here while it fades out, and until then costs nothing to keep.
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub enabled: bool,
+    /// How it fades in and out when `enabled` changes.
+    #[serde(default, skip_serializing_if = "is_instant")]
+    pub ease: Ease,
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn is_true(b: &bool) -> bool {
+    *b
+}
+
+fn is_instant(e: &Ease) -> bool {
+    *e == Ease::default()
 }
 
 impl Layer {
     pub fn new(effect: EffectSpec) -> Self {
-        Layer { effect, blend: BlendMode::Normal, opacity: 1.0 }
+        Layer { effect, blend: BlendMode::Normal, opacity: 1.0, enabled: true, ease: Ease::default() }
     }
 
     pub fn blend(mut self, mode: BlendMode, opacity: f32) -> Self {

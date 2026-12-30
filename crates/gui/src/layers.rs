@@ -28,13 +28,18 @@ pub struct EditorLayer {
     pub blend: BlendMode,
     pub opacity: f32,
     pub visible: bool,
+    /// Seconds a layer takes to fade in when it is switched on and out when it is switched off. `0`: at once.
+    #[serde(default)]
+    pub ease_secs: f32,
+    #[serde(default)]
+    pub ease_curve: effects::EaseCurve,
     /// Empty: the layer covers every zone.
     pub targets: Vec<ZoneKey>,
 }
 
 impl EditorLayer {
     pub fn new(name: impl Into<String>, effect: EffectSpec) -> Self {
-        EditorLayer { name: name.into(), effect, blend: BlendMode::Normal, opacity: 1.0, visible: true, targets: Vec::new() }
+        EditorLayer { name: name.into(), effect, blend: BlendMode::Normal, opacity: 1.0, visible: true, ease_secs: 0.0, ease_curve: effects::EaseCurve::default(), targets: Vec::new() }
     }
 
     pub fn covers_everything(&self) -> bool {
@@ -133,8 +138,12 @@ impl Layers {
     /// What the engine composites: one assignment per target of each visible layer, bottom first.
     pub fn assignments(&self) -> Vec<LayerAssignment> {
         let mut out = Vec::new();
-        for l in self.list.iter().filter(|l| l.visible) {
-            let layer = Layer { effect: l.effect.clone(), blend: l.blend, opacity: l.opacity.clamp(0.0, 1.0) };
+        for l in &self.list {
+            // a layer that is off is left out, unless it eases: then it stays (off) while it fades out, and costs nothing once it has
+            if !l.visible && l.ease_secs <= 0.0 {
+                continue;
+            }
+            let layer = Layer { effect: l.effect.clone(), blend: l.blend, opacity: l.opacity.clamp(0.0, 1.0), enabled: l.visible, ease: effects::Ease { secs: l.ease_secs.max(0.0), curve: l.ease_curve } };
             if l.covers_everything() {
                 out.push(LayerAssignment { fixture: None, zone: None, layer });
             } else {
@@ -149,6 +158,31 @@ impl Layers {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_layer_that_eases_stays_in_the_scene_while_it_fades_out_and_one_that_does_not_leaves() {
+        let mut l = Layers::default();
+        let mut eased = layer("eased", "solid");
+        eased.ease_secs = 2.0;
+        eased.ease_curve = effects::EaseCurve::Smoother;
+        l.add(eased);
+        l.add(layer("plain", "solid"));
+        let on = l.assignments();
+        assert_eq!(on.len(), 2);
+        assert!(on[0].layer.enabled && on[0].layer.ease == effects::Ease { secs: 2.0, curve: effects::EaseCurve::Smoother });
+        l.list[0].visible = false;
+        l.list[1].visible = false;
+        let off = l.assignments();
+        assert_eq!(off.len(), 1, "the plain layer is gone at once, the eased one is there to fade");
+        assert!(!off[0].layer.enabled);
+    }
+
+    #[test]
+    fn layers_saved_before_easing_existed_still_load_and_do_not_ease() {
+        let old = r#"{"name":"x","effect":{"program":"solid"},"blend":"Normal","opacity":1.0,"visible":true,"targets":[]}"#;
+        let l: EditorLayer = serde_json::from_str(old).unwrap();
+        assert_eq!(l.ease_secs, 0.0);
+    }
+
     use super::*;
 
     fn layer(name: &str, program: &str) -> EditorLayer {

@@ -36,6 +36,43 @@ pub struct AudioState {
 
 /// How many recent beats an effect can see: enough for a ripple to play out from each.
 pub const BEAT_HISTORY: usize = 8;
+/// How far the effects' clock (`time()`) runs before it starts again from zero, in seconds. A shader's clock is a `float`, and one that had run
+/// for a day could tell moments 8 ms apart no better than that: motion that was smooth stutters, a little more each hour. An hour keeps it fine
+/// to a quarter of a millisecond, and a whole number of seconds long, so what repeats in whole seconds does not jump at the turn.
+pub const CLOCK_WRAP: f32 = 3600.0;
+
+/// How long the picture takes to change from the clock before the turn to the clock after it, so the turn is not a jump.
+pub const CLOCK_FADE_SECS: f32 = 5.0;
+
+/// The effects' clock for a time since the engine started: counted exactly, then wrapped so the `float` an effect sees stays precise.
+pub fn clock_of(elapsed: std::time::Duration) -> f32 {
+    clock_at(elapsed).time
+}
+
+/// What the effects' clock says, and for a few seconds after each turn what it would still say had it not turned.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Clock {
+    /// `time()`.
+    pub time: f32,
+    /// Just after a turn: `(the time the clock before the turn would say, how much of the picture it still makes up, 1 falling to 0)`. The
+    /// engine works the frame out for both and mixes them, so the turn fades.
+    pub before: Option<(f32, f32)>,
+}
+
+impl Clock {
+    pub fn plain(time: f32) -> Clock {
+        Clock { time, before: None }
+    }
+}
+
+pub fn clock_at(elapsed: std::time::Duration) -> Clock {
+    let secs = elapsed.as_secs_f64();
+    let time = (secs % CLOCK_WRAP as f64) as f32;
+    // the first turn is at CLOCK_WRAP: before that there is no clock before it
+    let before = (secs >= CLOCK_WRAP as f64 && time < CLOCK_FADE_SECS).then(|| (time + CLOCK_WRAP, 1.0 - crate::EaseCurve::EaseInOut.apply(time / CLOCK_FADE_SECS)));
+    Clock { time, before }
+}
+
 /// The time of a beat that never happened: long before any effect's clock.
 pub const NO_BEAT: f32 = -1.0e6;
 
@@ -72,6 +109,15 @@ impl AudioTracker {
     pub fn update(&mut self, frame: Option<&AudioFrame>, dt: f32) -> &AudioState {
         self.clock += dt;
         self.step(frame, dt)
+    }
+
+    /// The effects' clock was set back by `by` seconds (see [`CLOCK_WRAP`]): beats keep their distance from now.
+    pub fn rewind(&mut self, by: f32) {
+        self.clock -= by;
+        let s = &mut self.state;
+        for t in s.beat_times.iter_mut().filter(|t| **t > NO_BEAT * 0.5) {
+            *t -= by;
+        }
     }
 
     /// [`update`](Self::update) at a known moment of the effects' clock (`time()`), which is what beats are stamped with.
@@ -238,6 +284,27 @@ pub trait Runtime: Send {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_effects_clock_stays_fine_after_a_day_and_beats_survive_the_turn() {
+        use std::time::Duration;
+        // a day and a bit in: one frame later is still one frame later, to within a few percent
+        let day = Duration::from_secs(30 * 3600 + 17);
+        let (a, b) = (clock_of(day), clock_of(day + Duration::from_micros(16_667)));
+        assert!(a < CLOCK_WRAP && b < CLOCK_WRAP, "{a} {b}");
+        assert!(((b - a) - 0.016_667).abs() < 0.000_5, "a frame was {} s", b - a);
+        // what an f32 of the raw seconds could do: it moves in steps of half a frame or more (about 8 ms)
+        let raw = day.as_secs_f32();
+        assert!(f32::from_bits(raw.to_bits() + 1) - raw > 0.005, "the raw clock was fine here");
+        // the turn: the clock goes back to near zero, and a beat that was 0.5 s ago still is
+        let mut t = AudioTracker::default();
+        let beat = AudioFrame { beat: true, beat_strength: 1.0, ..AudioFrame::silence(16) };
+        t.update_at(Some(&beat), 0.016, CLOCK_WRAP - 0.5);
+        t.rewind(CLOCK_WRAP);
+        let after = t.update_at(None, 0.016, 0.0).clone();
+        assert!((0.0 - after.beat_times[0] - 0.5).abs() < 1e-3, "{:?}", after.beat_times[0]);
+        assert_eq!(after.beat_times[1], NO_BEAT, "a beat that never happened stays that way");
+    }
+
     use super::*;
 
     fn loud() -> AudioFrame {

@@ -173,6 +173,17 @@ impl Gui {
         if let Some(v) = self.number_row(ui, &format!("layer.{i}.opacity"), "Opacity", l.opacity * 100.0, self.settings.canvas.opacity_step_percent, 0.0, 100.0, 0, "%") {
             self.ws.layers.list[i].opacity = v / 100.0;
         }
+        if let Some(v) = self.number_row(ui, &format!("layer.{i}.ease"), "Ease time", l.ease_secs, 0.5, 0.0, 60.0, 1, "s") {
+            self.ws.layers.list[i].ease_secs = v;
+        }
+        if l.ease_secs > 0.0 {
+            let _r = ui.element(&row(format!("layer.{i}.curverow")));
+            label(ui, "Ease curve", 12, p.text_muted);
+            spacer(ui);
+            if button(ui, &p, &format!("layer.{i}.curve"), l.ease_curve.name(), false) {
+                self.ws.layers.list[i].ease_curve = l.ease_curve.next();
+            }
+        }
         // where it applies
         let covers = if l.covers_everything() { "Covers: the whole canvas".to_string() } else { format!("Covers only: {}", l.targets.iter().map(|k| k.zone.as_str()).collect::<Vec<_>>().join(", ")) };
         for line in wrap_text(&covers, 46) {
